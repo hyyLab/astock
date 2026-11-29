@@ -161,17 +161,45 @@ function metrics(strategy:TrendStrategyId,trades:TrendTrade[],curve:Array<{trade
       return {group,trades:a.length,winRatePct:a.length?a.filter(x=>x.netReturn>0).length/a.length*100:null,averageReturnPct:a.length?avg(a.map(x=>x.netReturn))*100:null};})};
 }
 function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendConfig){
-  const positions=new Map<string,Position>(),trades:TrendTrade[]=[],curve:Array<{tradeDate:string;equity:number;dailyReturn:number}>=[];
-  const history=new Map<string,TrendFeature[]>();let equity=1,exposureDays=0,highDropStreak=0,prevHigh=0;
+  const positions=new Map<string,Position>(),trades:TrendTrade[]=[];
+  const curve:Array<{tradeDate:string;equity:number;dailyReturn:number}>=[];
+  const history=new Map<string,TrendFeature[]>(),pendingEntries=new Set<string>(),pendingExits=new Map<string,string>();
+  let equity=1,exposureDays=0,hasSeenFourBoard=false,lowBoardStreak=0;
   for(let di=0;di<data.dates.length;di++){
     const date=data.dates[di],rows=data.barsByDate.get(date)??[],byCode=new Map(rows.map(x=>[x.stockCode,x]));
     const prevDate=data.dates[di-1],prevRows=prevDate?data.barsByDate.get(prevDate)??[]:[],prevMap=new Map(prevRows.map(x=>[x.stockCode,x]));
     const market=data.marketByDate.get(date)??{tradeDate:date,limitUpCount:0,brokenCount:0,highestBoard:0,breadthAboveMa20:0};
-    const dayPnl=0;let dailyPnl=dayPnl;
+    let dailyPnl=0;
     for(const [code,pos] of [...positions]){
-      const r=byCode.get(code);if(!r)continue;
-      pos.age++;pos.highClose=Math.max(pos.highClose,r.close);pos.noNewHigh=r.close>pos.signalClose?0:pos.noNewHigh+1;
-      let reason:string|null=null;
+      const r=byCode.get(code),prev=prevMap.get(code);if(!r||!prev)continue;
+      const reason=pendingExits.get(code);
+      if(reason&&isSellable(r,prev.close)){
+        const exit=r.open*(1-cfg.slippageRate),gross=pct(exit,pos.entryPrice),net=gross-cfg.feeRate;
+        trades.push({strategy,stockCode:code,stockName:pos.name,signalDate:pos.signalDate,entryDate:pos.entryDate,
+          entryPrice:pos.entryPrice,exitDate:date,exitPrice:exit,weight:pos.weight,grossReturn:gross,
+          netReturn:net,holdingDays:pos.age,exitReason:reason,floatMarketCap:pos.cap});
+        dailyPnl+=pos.weight*(pct(exit,prev.close)-cfg.feeRate/2);
+        positions.delete(code);pendingExits.delete(code);
+      }else{dailyPnl+=pos.weight*pct(r.close,prev.close);}
+    }
+    for(const code of [...pendingEntries]){
+      pendingEntries.delete(code);if(positions.size>=cfg.maxPositions)break;
+      const r=byCode.get(code),prev=prevMap.get(code);
+      if(!r||!prev||positions.has(code)||!isBuyable(r,prev.close))continue;
+      const weight=Math.min(cfg.maxWeight,cfg.maxPortfolioWeight/cfg.maxPositions),entry=r.open*(1+cfg.slippageRate);
+      positions.set(code,{code,name:r.stockName,signalDate:prevDate??date,entryDate:date,entryPrice:entry,
+        signalClose:prev.close,weight,cap:r.floatMarketCap,highClose:r.close,age:1,noNewHigh:r.close>prev.close?0:1});
+      dailyPnl+=weight*(pct(r.close,entry)-cfg.feeRate/2);
+    }
+    for(const [code,pos] of positions){
+      const r=byCode.get(code),prev=prevMap.get(code);if(!r||!prev||pos.entryDate===date)continue;
+      pos.age++;pos.highClose=Math.max(pos.highClose,r.close);
+      pos.noNewHigh=r.close>pos.signalClose?0:pos.noNewHigh+1;
+    }
+    if(market.highestBoard>=4)hasSeenFourBoard=true;
+    if(hasSeenFourBoard&&market.highestBoard<=2)lowBoardStreak++;else lowBoardStreak=0;
+    for(const [code,pos] of positions){
+      const r=byCode.get(code);if(!r)continue;let reason:string|null=null;
       if(strategy==="A_BREAKOUT_60"){
         if(r.close<r.ma20)reason="收盘跌破MA20";
         else if(r.close<pos.signalClose*0.95)reason="收盘跌破突破日收盘5%";
@@ -181,35 +209,27 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
       }else{
         if(r.close<r.ma10)reason="收盘跌破MA10";
         else if(r.close/r.open-1<-.07&&r.volumeRatio>2)reason="单日跌幅超7%且VR>2";
-        else if(highDropStreak>=2)reason="市场连板高度连续两日降至2及以下";
+        else if(lowBoardStreak>=2)reason="市场连板高度连续两日降至2及以下";
         else if(r.close<=pos.highClose*.92)reason="最高收盘回撤8%";
         else if(pos.age>=10)reason="持有满10日";
       }
-      if(reason){const prev=prevMap.get(code);if(prev&&isSellable(r,prev.close)){
-        const exit=r.open*(1-cfg.slippageRate),gross=pct(exit,pos.entryPrice),net=gross-cfg.feeRate;
-        trades.push({strategy,stockCode:code,stockName:pos.name,signalDate:pos.signalDate,entryDate:pos.entryDate,entryPrice:pos.entryPrice,
-          exitDate:date,exitPrice:exit,weight:pos.weight,grossReturn:gross,netReturn:net,holdingDays:pos.age,exitReason:reason,floatMarketCap:pos.cap});
-        dailyPnl+=pos.weight*net;positions.delete(code);
-      }}
+      if(reason)pendingExits.set(code,reason);
     }
-    if(market.highestBoard<=2&&prevHigh>=4)highDropStreak++;else highDropStreak=0;prevHigh=market.highestBoard;
+    if(di<data.dates.length-1){
+      const picks=strategy==="A_BREAKOUT_60"?signalsA(rows,history,market,p):signalsB(rows,history,market,data,di,p);
+      for(const r of picks){if(positions.size+pendingEntries.size>=cfg.maxPositions)break;if(!positions.has(r.stockCode))pendingEntries.add(r.stockCode);}
+    }
     if(positions.size)exposureDays++;
-    const picks=strategy==="A_BREAKOUT_60"?signalsA(rows,history,market,p):signalsB(rows,history,market,data,di,p);
-    for(const r of picks){
-      if(positions.size>=cfg.maxPositions)break;if(positions.has(r.stockCode))continue;
-      const prev=prevMap.get(r.stockCode);if(!prev||!isBuyable(r,prev.close))continue;
-      const weight=Math.min(cfg.maxWeight,cfg.maxPortfolioWeight/cfg.maxPositions),entry=r.open*(1+cfg.slippageRate);
-      positions.set(r.stockCode,{code:r.stockCode,name:r.stockName,signalDate:date,entryDate:date,entryPrice:entry,signalClose:r.close,
-        weight,cap:r.floatMarketCap,highClose:r.close,age:0,noNewHigh:0});
-    }
-    for(const [code,pos] of positions){const r=byCode.get(code),prev=prevMap.get(code);if(r&&prev)dailyPnl+=pos.weight*pct(r.close,prev.close);}
     equity*=1+dailyPnl;curve.push({tradeDate:date,equity,dailyReturn:dailyPnl});
     for(const r of rows){const a=history.get(r.stockCode)??[];a.push(r);if(a.length>120)a.shift();history.set(r.stockCode,a);}
   }
   const last=data.dates[data.dates.length-1],lastRows=last?data.barsByDate.get(last)??[]:[];
-  for(const pos of positions.values()){const r=lastRows.find(x=>x.stockCode===pos.code);if(!r)continue;const gross=pct(r.close,pos.entryPrice);
-    trades.push({strategy,stockCode:pos.code,stockName:pos.name,signalDate:pos.signalDate,entryDate:pos.entryDate,entryPrice:pos.entryPrice,
-      exitDate:last!,exitPrice:r.close,weight:pos.weight,grossReturn:gross,netReturn:gross-cfg.feeRate,holdingDays:pos.age,exitReason:"样本期末估值",floatMarketCap:pos.cap});}
+  for(const pos of positions.values()){
+    const r=lastRows.find(x=>x.stockCode===pos.code);if(!r)continue;const gross=pct(r.close,pos.entryPrice);
+    trades.push({strategy,stockCode:pos.code,stockName:pos.name,signalDate:pos.signalDate,entryDate:pos.entryDate,
+      entryPrice:pos.entryPrice,exitDate:last!,exitPrice:r.close,weight:pos.weight,grossReturn:gross,
+      netReturn:gross-cfg.feeRate,holdingDays:pos.age,exitReason:"样本期末按收盘估值",floatMarketCap:pos.cap});
+  }
   return {trades,curve,exposure:data.dates.length?exposureDays/data.dates.length:0};
 }
 export async function loadTrendData():Promise<TrendDataSet>{
