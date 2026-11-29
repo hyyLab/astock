@@ -10,7 +10,7 @@ export interface TrendFeature extends TrendBar {
   ma10: number; ma20: number; ma60: number; ma20Slope10: number; ma60Slope10: number;
   volumeRatio: number; rps60: number; return20: number; return60: number;
   amplitude20: number; high20Close: number; high60: number; low20: number;
-  isOneWord: boolean; isLimitUp: boolean; isLimitDown: boolean;
+  isOneWord: boolean; isLimitUp: boolean; isLimitDown: boolean; return5: number;
 }
 export interface MarketDay {
   tradeDate: string; limitUpCount: number; brokenCount: number; highestBoard: number;
@@ -18,7 +18,7 @@ export interface MarketDay {
 }
 export interface TrendDataSet {
   barsByDate: Map<string, TrendFeature[]>; dates: string[]; marketByDate: Map<string, MarketDay>;
-  themeByDate: Map<string, Map<string, number>>;
+  themeByDate: Map<string, Map<string, number>>; stockThemes: Map<string, string[]>;
 }
 export interface TrendTrade {
   strategy: TrendStrategyId; stockCode: string; stockName: string; signalDate: string;
@@ -77,6 +77,7 @@ function buildFeatures(bars:TrendBar[]){
         ma20Slope10:old20.length===20?pct(ma20,avg(old20.map(x=>x.close))):0,
         ma60Slope10:old60.length===60?pct(ma60,avg(old60.map(x=>x.close))):0,
         volumeRatio:s20.length===20?b.volume/avg(s20.map(x=>x.volume)):0,rps60:0,
+        return5:window(5).length===5?pct(b.close,window(5)[0].close):0,
         return5:window(5).length===5?pct(b.close,window(5)[0].close):0,
         return20:s20.length===20?pct(b.close,s20[0].close):0,
         return60:s60.length===60?pct(b.close,s60[0].close):0,
@@ -139,9 +140,10 @@ function signalsB(rows:TrendFeature[],history:Map<string,TrendFeature[]>,market:
   };
   return rows.filter(r=>{
     const h=history.get(r.stockCode)??[],last5=h.slice(-5),cap=r.floatMarketCap??NaN;
+    const [vLo,vHi]=rollingBand(h.map(x=>x.volumeRatio),0.6,0.95,p.vrMin,p.vrMax);
     return score(r)>0&&Number.isFinite(cap)&&cap>=50e8&&cap<=500e8&&!r.isSt&&!r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&
       r.close>r.ma20&&r.ma20>r.ma60&&r.ma20Slope10>0&&r.return20>=p.return20Min&&r.return20<=p.return20Max&&
-      r.volumeRatio>=p.vrMin&&r.volumeRatio<=p.vrMax&&r.close>=r.high20Close*p.highCloseRatio&&
+      r.volumeRatio>=vLo&&r.volumeRatio<=vHi&&r.close>=r.high20Close*p.highCloseRatio&&
       !last5.some(x=>x.close/x.open-1 < -0.07);
   }).sort((a,b)=>score(b)-score(a)).slice(0,3);
 }
@@ -193,7 +195,7 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
     }
     for(const [code,pos] of positions){
       const r=byCode.get(code),prev=prevMap.get(code);if(!r||!prev||pos.entryDate===date)continue;
-      pos.age++;pos.highClose=Math.max(pos.highClose,r.close);
+      pos.age++;
       pos.noNewHigh=r.close>pos.signalClose?0:pos.noNewHigh+1;
     }
     if(market.highestBoard>=4)hasSeenFourBoard=true;
@@ -214,6 +216,7 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
         else if(pos.age>=10)reason="持有满10日";
       }
       if(reason)pendingExits.set(code,reason);
+      pos.highClose=Math.max(pos.highClose,r.close);
     }
     if(di<data.dates.length-1){
       const picks=strategy==="A_BREAKOUT_60"?signalsA(rows,history,market,p):signalsB(rows,history,market,data,di,p);
@@ -234,7 +237,7 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
 }
 export async function loadTrendData():Promise<TrendDataSet>{
   const bars=await db.$queryRawUnsafe<Array<{tradeDate:string;stockCode:string;open:number;high:number;low:number;close:number;volume:number;amount:number|null;floatMarketCap:number|null}>>(
-    'SELECT "tradeDate","stockCode","open","high","low","close","volume","amount", CASE WHEN to_jsonb(b)->>\\'floatMarketCap\\' IS NOT NULL THEN (to_jsonb(b)->>\\'floatMarketCap\\')::double precision ELSE NULL END AS "floatMarketCap" FROM "DailyBarAll" b ORDER BY "tradeDate","stockCode"');
+    "SELECT \"tradeDate\",\"stockCode\",\"open\",\"high\",\"low\",\"close\",\"volume\",\"amount\", CASE WHEN to_jsonb(b)->>'floatMarketCap' IS NOT NULL THEN (to_jsonb(b)->>'floatMarketCap')::double precision ELSE NULL END AS \"floatMarketCap\" FROM \"DailyBarAll\" b ORDER BY \"tradeDate\",\"stockCode\"");
   const [basics,dailyStocks,markets,sentiments,limitUps,concepts,stockConcepts]=await Promise.all([
     db.stockBasic.findMany({select:{stockCode:true,stockName:true,listingDate:true}}),
     db.dailyStock.findMany({select:{tradeDate:true,stockCode:true,floatMarketCap:true}}),
@@ -266,7 +269,7 @@ export async function loadTrendData():Promise<TrendDataSet>{
   for(const lu of limitUps){const row=barsByDate.get(lu.tradeDate)?.find(x=>x.stockCode===lu.stockCode);if(!row)continue;
     const cluster="__RET5_"+String(Math.floor((row.return5+0.2)/0.05));
     const m=themeByDate.get(lu.tradeDate)??new Map<string,number>();m.set(cluster,(m.get(cluster)??0)+1);themeByDate.set(lu.tradeDate,m);}
-  for(const date of dates){const rows=barsByDate.get(date)??[],m=marketByDate.get(date);if(m)m.breadthAboveMa20=rows.length?rows.filter(x=>x.close>x.ma20).length/rows.length:0;}
+  for(const date of dates){const rows=barsByDate.get(date)??[],m=marketByDate.get(date);if(m)m.breadthAboveMa20=rows.filter(x=>x.volumeRatio>0).length?rows.filter(x=>x.volumeRatio>0&&x.close>x.ma20).length/rows.filter(x=>x.volumeRatio>0).length:0;}
   return {barsByDate,dates,marketByDate,themeByDate,stockThemes};
 }
 export async function runTrendBacktest(strategy:TrendStrategyId,overrides:Partial<Params>={},config:Partial<TrendConfig>={}):Promise<TrendBacktestResult>{
