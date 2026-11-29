@@ -155,7 +155,7 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
         floatMarketCap: true,
         boardCount: true,
       },
-      orderBy: [{ tradeDate: "asc" }, { stockCode: "asc" }],
+      
     }),
     prisma.boardHistory.findMany({
       select: { tradeDate: true, stockCode: true, boardCount: true },
@@ -170,7 +170,7 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
         low: true,
         close: true,
       },
-      orderBy: [{ tradeDate: "asc" }, { stockCode: "asc" }],
+      
     }),
   ]);
 
