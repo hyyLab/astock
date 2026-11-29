@@ -100,7 +100,7 @@ function buildFeatures(bars:TrendBar[]){
 }
 const baseEligible=(r:TrendFeature)=>r.status==="active"&&!r.isSt&&r.tradingAge>=120&&!r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&!r.isLimitDown;
 function buyableAtOpen(r:TrendFeature,prevClose:number){const upperLimit=prevClose*(1+r.limitRate);return !r.isSuspended&&r.open>0&&Math.abs(r.open-upperLimit)>.01;}
-function sellable(r:TrendFeature,prev:number){return !r.isSuspended&&!r.isOneWord&&Math.abs(r.open-prev*(1-r.limitRate))>.011;}
+function sellableAtOpen(r:TrendFeature,prevClose:number){const lowerLimit=prevClose*(1-r.limitRate);return !r.isSuspended&&r.open>0&&Math.abs(r.open-lowerLimit)>.01;}
 function signalA(rows:TrendFeature[],hist:Map<string,TrendFeature[]>,p:Params){
  return rows.filter(r=>{const h=hist.get(r.stockCode)||[],prior=h.slice(-60),hi=prior.length===60?Math.max(...prior.map(x=>x.high)):0;
  const [lo,up]=rollingBand(prior.map(x=>x.volumeRatio),.6,.95,p.vrMin,p.vrMax),cap=r.floatMarketCap??NaN;
@@ -183,7 +183,7 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
    const r=by.get(code),pr=prev.get(code)||hist.get(code)?.[hist.get(code)!.length-1];
    if(!r){if(pos.entryDate!==date)pos.age++;continue;}
    if(!pr)continue;
-   if(pos.pendingExit&&sellable(r,pr.close)){
+   if(pos.pendingExit&&sellableAtOpen(r,pr.close)){
     const exit=r.open*(1-cfg.slippageRate),gross=pct(exit,pos.entryPrice);
     trades.push({strategy,stockCode:code,stockName:pos.name,signalDate:pos.signalDate,stage:pos.stage,entryDate:pos.entryDate,entryPrice:pos.entryPrice,exitDate:date,exitPrice:exit,weight:pos.weight,grossReturn:gross,netReturn:gross-cfg.feeRate,holdingDays:pos.age,exitReason:pos.pendingExit,floatMarketCap:pos.cap});
     addPnl(pos,pos.weight*(pct(exit,pr.close)-cfg.feeRate/2));positions.delete(code);
