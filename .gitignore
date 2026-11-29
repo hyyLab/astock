@@ -8,6 +8,8 @@ logs/
 *.pem
 *.log
 
+data/trend-backtest/
+
 # Local generated full-market intraday aggregation artifacts
 data/trend-backtest/intraday-aggregate/
 

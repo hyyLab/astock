@@ -160,7 +160,7 @@ function metrics(strategy:TrendStrategyId,trades:TrendTrade[],curve:Array<{trade
  maxDrawdownPct:enough?dd*100:null,calmar:enough&&dd<0&&annual!==null?annual/Math.abs(dd*100):null,sharpe:enough&&variance>0?mean/Math.sqrt(variance)*Math.sqrt(252):null,
  winRatePct:trades.length?wins.length/trades.length*100:null,profitLossRatio:wins.length&&loss.length?avg(wins.map(t=>t.netReturn))/Math.abs(avg(loss.map(t=>t.netReturn))):null,
  turnoverPct:dates.length?trades.reduce((s,t)=>s+t.weight*2,0)/dates.length*100:0,averageHoldingDays:trades.length?avg(trades.map(t=>t.holdingDays)):null,
- tradeCount:trades.length,exposurePct:exposure*100,status:enough?"OK":"数据不足",marketCapGroups:capGroups,stageGroups,
+ tradeCount:trades.length,exposurePct:exposure*100,status:enough?"OK":"INSUFFICIENT_DATA",marketCapGroups:capGroups,stageGroups,
  exitReasonGroups:[...reasons].map(([reason,a])=>({reason,trades:a.length,winRatePct:a.filter(t=>t.netReturn>0).length/a.length*100,averageReturnPct:avg(a.map(t=>t.netReturn))*100}))};
 }
 function groupMetric(group:string,a:TrendTrade[],daily:number[],days:number,validDays:number):GroupMetric{const ok=a.length>=20&&validDays>=60,dd=ok?ddOf(daily):null,total=daily.reduce((v,r)=>v*(1+r),1)-1,ann=ok&&total>-1?((1+total)**(252/days)-1)*100:null;return{group,trades:a.length,winRatePct:a.length?a.filter(t=>t.netReturn>0).length/a.length*100:null,averageReturnPct:a.length?avg(a.map(t=>t.netReturn))*100:null,maxDrawdownPct:dd,calmar:dd!==null&&dd<0&&ann!==null?ann/Math.abs(dd):null,status:ok?"OK":"样本不足"};}
@@ -254,7 +254,12 @@ function assertBacktestCoverage(coverage:CoverageDay[]){
  }
 }
 export async function runTrendBacktest(strategy:TrendStrategyId,overrides:Partial<Params>={},config:Partial<TrendConfig>={}):Promise<TrendBacktestResult>{
- const data=await loadTrendData();assertBacktestCoverage(data.coverage);const cfg={...DEFAULT_CONFIG,...config},params={...trendStrategyDefaults[strategy],...overrides};
+ // N1 safeguard: persisted theme membership currently derives only from that day's limit-up roster.
+ // B excludes limit-up stocks, so its candidate universe is undefined without historical full-market membership snapshots.
+ if(strategy==="B_LIMITUP_MIDCAP")throw new Error("STRATEGY_NOT_IMPLEMENTED: B_LIMITUP_MIDCAP requires date-keyed theme membership for non-limit-up stocks; current LimitUp.themes and DailyConcept.members cover limit-up stocks only. Do not interpret zero candidates/trades as no signal.");
+ const data=await loadTrendData();assertBacktestCoverage(data.coverage);
+ const capRate=data.coverage.reduce((n,x)=>n+x.capStocks,0)/Math.max(1,data.coverage.reduce((n,x)=>n+x.activeStocks,0));
+ const cfg={...DEFAULT_CONFIG,...config},params={...trendStrategyDefaults[strategy],...overrides};
  const base=runCore(data,strategy,params,cfg),toMetrics=(r:ReturnType<typeof runCore>)=>metrics(strategy,r.trades,r.curve,data.dates,r.validTradingDays,r.exposure,r.stageReturns,r.capReturns);
  const sensitivity:TrendBacktestResult["sensitivity"]=[];for(const [name,value]of Object.entries(params)){if(!Number.isFinite(value)||value===0)continue;
   const lo=runCore(data,strategy,{...params,[name]:value*.8},cfg),hi=runCore(data,strategy,{...params,[name]:value*1.2},cfg);
@@ -265,7 +270,7 @@ export async function runTrendBacktest(strategy:TrendStrategyId,overrides:Partia
   "最近220个交易日统计，之前80个交易日仅预热；交易日历取DailyMarket。",
   "策略按2026-11-29候选清单执行：A不叠加市场宽度/振幅门槛；C以MA20±2%为回踩区间、缩量阈值0.7，确认日收阳并站回MA10/MA20；D按方案§2.4分档。",
   "DailyBarAll仅读取OHLCV/amount；市值仅回退DailyStock.floatMarketCap，NULL不估算；IntradaySnap不参与成交价。",
-  "当前库不可产出收益结论：DailyStock.floatMarketCap历史数据仅覆盖池内股票，DailyBarAll不含市值；全窗口市值覆盖率不足90%时启动即阻断。阻断或零交易不得解释为策略表现，必须先补齐可信历史全市场流通市值。",
+  `历史流通市值覆盖率为${(capRate*100).toFixed(1)}%，${capRate>=.9?"达到90%启动阈值；仍需留意单日覆盖缺口。":"低于90%启动阈值；本次运行应被启动预检阻断，不能形成收益结论。"}`,
   "上市年龄优先按StockBasic.listingDate映射到DailyMarket交易日历；listingDate缺失时按该股可用日线计数，上市不足120交易日剔除；ST/退市、停牌、一字板及涨跌停不可成交。",
   "T+1成交只按开盘价与理论涨跌停价判断；开盘可成交、盘中随后触板仍按开盘成交。前复权数据在除权除息日可能使理论限价估算偏离真实限价。",
   "前复权开盘价是T+1成交价近似，不是真实历史成交价；成本往返0.15%/0.20%及高压0.30%，滑点0/5/10bp。",

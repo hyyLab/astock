@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { runTrendBacktest, trendStrategyDefaults, type TrendStrategyId } from "../src/backtest/trendBacktest";
 
 const ids: TrendStrategyId[] = ["A_BREAKOUT_60", "B_LIMITUP_MIDCAP", "C_PULLBACK_MA10", "D_SIZE_RPS_ROTATION"];
@@ -6,6 +6,7 @@ const arg = process.argv[2] ?? "all";
 const selected = arg === "all" ? ids : ids.filter(x => x === arg);
 if (!selected.length) throw new Error("Usage: bun scripts/run-trend-backtest.ts all|A_BREAKOUT_60|B_LIMITUP_MIDCAP|C_PULLBACK_MA10|D_SIZE_RPS_ROTATION");
 const outDir = "data/trend-backtest";
+await rm(outDir, { recursive: true, force: true });
 await mkdir(outDir, { recursive: true });
 const summary: Array<Record<string, unknown>> = [];
 for (const strategy of selected) {
@@ -73,19 +74,22 @@ for (const strategy of selected) {
     "",
   ].join("\n");
   await writeFile(outDir + "/" + strategy + ".md", md, "utf8");
-  summary.push({ strategy, status: "OK", metrics: result.metrics, jsonPath });
+  summary.push({ strategy, status: result.metrics.status, metrics: result.metrics, jsonPath });
   console.log(strategy + ": " + result.metrics.status + ", trades=" + result.metrics.tradeCount + ", report=" + jsonPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    const status = /趋势回测已阻断/.test(message) ? "BLOCKED" : "ERROR";
+    const status = /STRATEGY_NOT_IMPLEMENTED/.test(message) ? "STRATEGY_NOT_IMPLEMENTED" : /趋势回测已阻断/.test(message) ? "BLOCKED" : "ERROR";
     summary.push({ strategy, status, result: "NOT_RUN", error: message });
     console.error(strategy + ": " + status + " — " + message);
   }
 }
-const failureCount = summary.filter(x => x.status !== "OK").length;
+const completedCount = summary.filter(x => x.status === "OK" || x.status === "INSUFFICIENT_DATA").length;
+const failureCount = summary.length - completedCount;
+const allNotRun = summary.every(x => ["BLOCKED", "ERROR", "STRATEGY_NOT_IMPLEMENTED"].includes(String(x.status)));
 await writeFile(outDir + "/summary.json", JSON.stringify({
-  status: failureCount ? "PARTIAL_OR_BLOCKED" : "OK",
+  status: failureCount ? (completedCount ? "PARTIAL_OR_BLOCKED" : "BLOCKED") : (summary.some(x => x.status === "INSUFFICIENT_DATA") ? "COMPLETED_WITH_INSUFFICIENT_DATA" : "OK"),
   failureCount,
   strategies: summary,
   defaults: trendStrategyDefaults,
 }, null, 2) + "\n", "utf8");
+if (allNotRun) process.exitCode = 1;
