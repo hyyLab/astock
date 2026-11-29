@@ -13,7 +13,9 @@
 // - n < 20 时 conclusion 为 null，不输出结论。
 // ============================================================
 
+import { Prisma } from "@prisma/client";
 import { db as prisma } from "@/lib/db";
+import { loadDailyStockByPairs, type DailyStockPair } from "@/lib/services/dailyStockPairs";
 
 export interface SealStrengthBucketStat {
   bucket: string;
@@ -141,7 +143,7 @@ function summarizeBucket(bucket: (typeof BUCKETS)[number], signalN: number, rows
 }
 
 export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
-  const [calendar, limitUps, boardHistory, dailyStocks] = await Promise.all([
+  const [calendar, limitUps, boardHistory] = await Promise.all([
     prisma.dailyMarket.findMany({
       select: { tradeDate: true },
       orderBy: { tradeDate: "asc" },
@@ -155,25 +157,12 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
         floatMarketCap: true,
         boardCount: true,
       },
-      
     }),
     prisma.boardHistory.findMany({
       select: { tradeDate: true, stockCode: true, boardCount: true },
       orderBy: { tradeDate: "asc" },
     }),
-    prisma.dailyStock.findMany({
-      select: {
-        tradeDate: true,
-        stockCode: true,
-        open: true,
-        high: true,
-        low: true,
-        close: true,
-      },
-      
-    }),
   ]);
-
   const dates = calendar.map((row) => row.tradeDate);
   const nextDateByDate = new Map<string, string>();
   for (let i = 0; i < dates.length - 1; i++) {
@@ -182,9 +171,6 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
 
   const boardByKey = new Map(
     boardHistory.map((row) => [`${row.tradeDate}|${row.stockCode}`, row]),
-  );
-  const dailyStockByKey = new Map(
-    dailyStocks.map((row) => [`${row.tradeDate}|${row.stockCode}`, row]),
   );
   const limitUpsByDate = new Map<string, typeof limitUps>();
   for (const row of limitUps) {
@@ -200,10 +186,13 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
   let signalCount = 0;
   let missingNextBarCount = 0;
 
+  // 预扫描：先算出每天的有效首板候选，收集真正需要的次日 (日期, 股票) 对，
+  // 再按对读取 DailyStock，避免全表 114 万行进 Node。
+  const pairs: DailyStockPair[] = [];
+  const candidateByDate = new Map<string, Array<{ row: (typeof limitUps)[number]; strength: number }>>();
   for (const tradeDate of dates) {
     const nextDate = nextDateByDate.get(tradeDate);
     if (!nextDate) continue; // 最后一个交易日没有可观察的 T+1 结果。
-
     const candidates = (limitUpsByDate.get(tradeDate) ?? [])
       .filter((row) => {
         const board = boardByKey.get(`${tradeDate}|${row.stockCode}`);
@@ -227,6 +216,28 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
         strength: (row.sealAmount as number) / (row.floatMarketCap as number),
       }))
       .sort((a, b) => a.strength - b.strength || a.row.stockCode.localeCompare(b.row.stockCode));
+
+    candidateByDate.set(tradeDate, candidates);
+    for (const candidate of candidates) {
+      pairs.push({ date: nextDate, code: candidate.row.stockCode });
+    }
+  }
+
+  const dailyStocks = await loadDailyStockByPairs<{
+    tradeDate: string;
+    stockCode: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+  }>(Prisma.sql`d.open, d.high, d.low, d.close`, pairs);
+  const dailyStockByKey = new Map(
+    dailyStocks.map((row) => [`${row.tradeDate}|${row.stockCode}`, row]),
+  );
+
+  for (const [tradeDate, candidates] of candidateByDate) {
+    const nextDate = nextDateByDate.get(tradeDate);
+    if (!nextDate) continue;
 
     // 每日横截面分四档，阈值只使用当日可见的首板样本。
     candidates.forEach((candidate, index) => {

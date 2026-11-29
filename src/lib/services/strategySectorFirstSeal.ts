@@ -9,6 +9,8 @@
 // ============================================================
 
 import { db as prisma } from "@/lib/db";
+import { Prisma } from "@prisma/client";
+import { loadDailyStockByPairs, type DailyStockPair } from "@/lib/services/dailyStockPairs";
 
 /** Wilson score interval for binomial proportion (default 95%). */
 export function wilsonInterval(
@@ -185,30 +187,16 @@ function legFromDs(ds: DailyStockLite): EventLeg | null {
  * 4) 次日指标来自 DailyStock（open/high/low/close/prevClose/changePct）
  */
 export async function getSectorFirstSealBundle(): Promise<SectorFirstSealBundle> {
-  const [limitUps, dailyStocks]: [LimitUpLite[], DailyStockLite[]] = await Promise.all([
-    prisma.limitUp.findMany({
-      orderBy: [{ tradeDate: "asc" }, { stockCode: "asc" }],
-      select: {
-        tradeDate: true,
-        stockCode: true,
-        firstLimitTime: true,
-        themes: true,
-        industry: true,
-      },
-    }),
-    prisma.dailyStock.findMany({
-      select: {
-        tradeDate: true,
-        stockCode: true,
-        open: true,
-        high: true,
-        low: true,
-        close: true,
-        prevClose: true,
-        changePct: true,
-      },
-    }),
-  ]);
+  const limitUps: LimitUpLite[] = await prisma.limitUp.findMany({
+    orderBy: [{ tradeDate: "asc" }, { stockCode: "asc" }],
+    select: {
+      tradeDate: true,
+      stockCode: true,
+      firstLimitTime: true,
+      themes: true,
+      industry: true,
+    },
+  });
 
   const dates = [...new Set(limitUps.map((r) => r.tradeDate))].sort();
   const nextDate = new Map<string, string>();
@@ -217,10 +205,6 @@ export async function getSectorFirstSealBundle(): Promise<SectorFirstSealBundle>
   }
 
   const dsKey = (d: string, c: string) => `${d}|${c}`;
-  const dsMap = new Map<string, DailyStockLite>();
-  for (const r of dailyStocks) {
-    dsMap.set(dsKey(r.tradeDate, r.stockCode), r);
-  }
 
   const byDateSector = new Map<string, Map<string, LuRow[]>>();
 
@@ -245,8 +229,15 @@ export async function getSectorFirstSealBundle(): Promise<SectorFirstSealBundle>
     }
   }
 
-  const firstLegs: EventLeg[] = [];
-  const followLegs: EventLeg[] = [];
+  // 预扫描：先按原逻辑算出每个 (日, 题材) 事件的首封与跟风名单，
+  // 收集真正需要的次日 (日期, 股票) 对，再按对读取 DailyStock，避免全表 114 万行进 Node。
+  interface PendingEvent {
+    nd: string;
+    first: LuRow;
+    followerRows: LuRow[];
+  }
+  const pendingEvents: PendingEvent[] = [];
+  const pairs: DailyStockPair[] = [];
 
   for (const [date, secMap] of byDateSector) {
     const nd = nextDate.get(date);
@@ -265,20 +256,46 @@ export async function getSectorFirstSealBundle(): Promise<SectorFirstSealBundle>
 
       const first = uniq[0];
       const followerRows = uniq.slice(1);
-
-      const firstDs = dsMap.get(dsKey(nd, first.stockCode));
-      if (!firstDs) continue;
-      const firstLeg = legFromDs(firstDs);
-      if (!firstLeg) continue;
-
-      const fLegs: EventLeg[] = [];
+      pendingEvents.push({ nd, first, followerRows });
+      pairs.push({ date: nd, code: first.stockCode });
       for (const f of followerRows) {
-        const ds = dsMap.get(dsKey(nd, f.stockCode));
-        if (!ds) continue;
-        const leg = legFromDs(ds);
-        if (leg) fLegs.push(leg);
+        pairs.push({ date: nd, code: f.stockCode });
       }
-      if (fLegs.length === 0) continue;
+    }
+  }
+
+  const dailyStocks = await loadDailyStockByPairs<{
+    tradeDate: string;
+    stockCode: string;
+    open: number;
+    high: number;
+    low: number;
+    close: number;
+    prevClose: number | null;
+    changePct: number;
+  }>(Prisma.sql`d.open, d.high, d.low, d.close, d."prevClose", d."changePct"`, pairs);
+  const dsMap = new Map<string, DailyStockLite>();
+  for (const r of dailyStocks) {
+    dsMap.set(dsKey(r.tradeDate, r.stockCode), r as DailyStockLite);
+  }
+
+  const firstLegs: EventLeg[] = [];
+  const followLegs: EventLeg[] = [];
+
+  for (const { nd, first, followerRows } of pendingEvents) {
+    const firstDs = dsMap.get(dsKey(nd, first.stockCode));
+    if (!firstDs) continue;
+    const firstLeg = legFromDs(firstDs);
+    if (!firstLeg) continue;
+
+    const fLegs: EventLeg[] = [];
+    for (const f of followerRows) {
+      const ds = dsMap.get(dsKey(nd, f.stockCode));
+      if (!ds) continue;
+      const leg = legFromDs(ds);
+      if (leg) fLegs.push(leg);
+    }
+    if (fLegs.length === 0) continue;
 
       const followHighOpenRate = fLegs.filter((l) => l.highOpen).length / fLegs.length;
       const avgClose = mean(fLegs.map((l) => l.closePremiumPct));
@@ -293,7 +310,6 @@ export async function getSectorFirstSealBundle(): Promise<SectorFirstSealBundle>
 
       firstLegs.push(firstLeg);
       followLegs.push(followLeg);
-    }
   }
 
   const firstSeal = buildGroupMetrics(firstLegs);
