@@ -490,3 +490,20 @@ model MarketRegimeTag {
   createdAt    DateTime @default(now())
   @@index([phase, tradeDate])
 }
+
+
+// Full-market forward-adjusted daily bars imported from the independent daily collector.
+model DailyBarAll {
+  tradeDate String
+  stockCode String
+  open      Float
+  high      Float
+  low       Float
+  close     Float
+  volume    Float // Eastmoney f56, shares in lots (手)
+  amount    Float // Eastmoney f57, CNY
+  createdAt DateTime @default(now()) @db.Timestamptz(3)
+
+  @@id([tradeDate, stockCode])
+  @@index([stockCode, tradeDate])
+}
