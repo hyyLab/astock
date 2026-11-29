@@ -7,8 +7,9 @@ const selected = arg === "all" ? ids : ids.filter(x => x === arg);
 if (!selected.length) throw new Error("Usage: bun scripts/run-trend-backtest.ts all|A_BREAKOUT_60|B_LIMITUP_MIDCAP|C_PULLBACK_MA10|D_SIZE_RPS_ROTATION");
 const outDir = "data/trend-backtest";
 await mkdir(outDir, { recursive: true });
-const summary: unknown[] = [];
+const summary: Array<Record<string, unknown>> = [];
 for (const strategy of selected) {
+  try {
   const result = await runTrendBacktest(strategy);
   const jsonPath = outDir + "/" + strategy + ".json";
   await writeFile(jsonPath, JSON.stringify(result, null, 2) + "\n", "utf8");
@@ -72,7 +73,19 @@ for (const strategy of selected) {
     "",
   ].join("\n");
   await writeFile(outDir + "/" + strategy + ".md", md, "utf8");
-  summary.push({ strategy, metrics: result.metrics, jsonPath });
+  summary.push({ strategy, status: "OK", metrics: result.metrics, jsonPath });
   console.log(strategy + ": " + result.metrics.status + ", trades=" + result.metrics.tradeCount + ", report=" + jsonPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const status = /趋势回测已阻断/.test(message) ? "BLOCKED" : "ERROR";
+    summary.push({ strategy, status, result: "NOT_RUN", error: message });
+    console.error(strategy + ": " + status + " — " + message);
+  }
 }
-await writeFile(outDir + "/summary.json", JSON.stringify({ strategies: summary, defaults: trendStrategyDefaults }, null, 2) + "\n", "utf8");
+const failureCount = summary.filter(x => x.status !== "OK").length;
+await writeFile(outDir + "/summary.json", JSON.stringify({
+  status: failureCount ? "PARTIAL_OR_BLOCKED" : "OK",
+  failureCount,
+  strategies: summary,
+  defaults: trendStrategyDefaults,
+}, null, 2) + "\n", "utf8");
