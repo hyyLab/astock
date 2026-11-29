@@ -10,3 +10,7 @@ logs/
 
 # Local generated full-market intraday aggregation artifacts
 data/trend-backtest/intraday-aggregate/
+
+# Local full-market daily-bar collection outputs
+data/daily-bars/
+data/daily-bars-smoke/
