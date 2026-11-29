@@ -85,7 +85,7 @@ function buildFeatures(bars:TrendBar[]){
         high20Close:s20.length?Math.max(...s20.map(x=>x.close)):0,
         high60:s60.length?Math.max(...s60.map(x=>x.high)):0,
         low20:s20.length?Math.min(...s20.map(x=>x.low)):0,isOneWord:oneWord,
-        isLimitUp:Math.abs(b.close-prevClose*(1+rate))<=0.011,
+        isLimitUp:Math.abs(b.close-prevClose*(1+rate))<=0.01,
         isLimitDown:Math.abs(b.close-prevClose*(1-rate))<=0.011};
       const a=byDate.get(b.tradeDate)??[];a.push(f);byDate.set(b.tradeDate,a);
     }
@@ -100,7 +100,7 @@ function rollingBand(history:number[],lowQ:number,highQ:number,fallbackLow:numbe
   const h=history.slice(-60);return h.length>=20?[quantile(h,lowQ),quantile(h,highQ)] as const:[fallbackLow,fallbackHigh] as const;
 }
 function isBuyable(r:TrendFeature,prevClose:number){
-  return !r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&Math.abs(r.open-prevClose*(1+r.limitRate))>0.011;
+  return !r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&Math.abs(r.open-prevClose*(1+r.limitRate))>0.01;
 }
 function isSellable(r:TrendFeature,prevClose:number){
   return !r.isSuspended&&!r.isOneWord&&!r.isLimitDown&&Math.abs(r.open-prevClose*(1-r.limitRate))>0.011;
@@ -144,7 +144,7 @@ function signalsB(rows:TrendFeature[],history:Map<string,TrendFeature[]>,market:
     return score(r)>0&&Number.isFinite(cap)&&cap>=50e8&&cap<=500e8&&!r.isSt&&!r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&
       r.close>r.ma20&&r.ma20>r.ma60&&r.ma20Slope10>0&&r.return20>=p.return20Min&&r.return20<=p.return20Max&&
       r.volumeRatio>=vLo&&r.volumeRatio<=vHi&&r.close>=r.high20Close*p.highCloseRatio&&
-      !last5.some(x=>x.close/x.open-1 < -0.07);
+      ![...last5,r].some((x,i,a)=>i>0&&x.close/a[i-1].close-1 < -0.07);
   }).sort((a,b)=>score(b)-score(a)).slice(0,3);
 }
 function metrics(strategy:TrendStrategyId,trades:TrendTrade[],curve:Array<{tradeDate:string;equity:number;dailyReturn:number}>,dates:string[],exposure:number):TrendMetrics{
@@ -210,7 +210,7 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
         else if(pos.age>=20)reason="持有满20日";
       }else{
         if(r.close<r.ma10)reason="收盘跌破MA10";
-        else if(r.close/r.open-1<-.07&&r.volumeRatio>2)reason="单日跌幅超7%且VR>2";
+        else if(r.close/(prevMap.get(code)?.close??r.close)-1<-.07&&r.volumeRatio>2)reason="单日跌幅超7%且VR>2";
         else if(lowBoardStreak>=2)reason="市场连板高度连续两日降至2及以下";
         else if(r.close<=pos.highClose*.92)reason="最高收盘回撤8%";
         else if(pos.age>=10)reason="持有满10日";
