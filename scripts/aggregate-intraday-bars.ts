@@ -29,6 +29,10 @@ function quantile(values: number[], p: number): number | null {
   return a[lo]+(a[hi]-a[lo])*(pos-lo);
 }
 const fmt = (n: number | null, d=2) => n === null || !Number.isFinite(n) ? "—" : n.toFixed(d);
+function timeMinutes(value: string): number | null {
+  const m=value.match(/^(\d{2}):(\d{2})/); if(!m) return null;
+  return Number(m[1])*60+Number(m[2]);
+}
 function csvCells(line: string): string[] {
   const out:string[]=[]; let v="", quoted=false;
   for(let i=0;i<line.length;i++){
@@ -62,12 +66,12 @@ async function main() {
     throw new Error("Invalid date range; use YYYY-MM-DD and start <= end");
   }
   mkdirSync(outDir,{recursive:true});
-  const barsFile=join(outDir,"daily-bar-all.csv");
+  const barsFile=join(outDir,"intraday-sampled-bar-proxy.csv");
   const coverageFile=join(outDir,"coverage-by-day.csv");
   const sampleFile=join(outDir,"open-price-check-20.csv");
   const reportFile=join(outDir,"validation-report.md");
-  writeFileSync(barsFile,"tradeDate,stockCode,stockName,open,high,low,close,volume,amount,floatMarketCap,firstPollTs,lastPollTs,snapCount,openIsProxy\n");
-  writeFileSync(coverageFile,"tradeDate,snapshotRows,snapshotStocks,completeBars,activeBasicUniverse,missingActiveBasic,snapCountMin,snapCountP50,snapCountP90,snapCountP95,snapCountMax\n");
+  writeFileSync(barsFile,"tradeDate,stockCode,stockName,open,high,low,close,volume,amount,floatMarketCap,firstPollTs,lastPollTs,snapCount,openIsProxy,sessionEdgeCovered\n");
+  writeFileSync(coverageFile,"tradeDate,snapshotRows,snapshotStocks,sampledProxyBars,activeBasicUniverse,missingActiveBasic,firstAtOrBefore0935,lastAtOrAfter1455,bothSessionEdges,firstPollP50Min,firstPollP90Min,lastPollP10Min,lastPollP50Min,snapCountMin,snapCountP50,snapCountP90,snapCountP95,snapCountMax\n");
 
   const dates=(await db.dailyMarket.findMany({
     where:{tradeDate:{gte:start,lte:end}},select:{tradeDate:true},orderBy:{tradeDate:"asc"},
@@ -77,7 +81,7 @@ async function main() {
     where:{status:"active",listingDate:{not:null}},select:{stockCode:true,listingDate:true},
   });
 
-  const daily:Array<{date:string;rows:number;stocks:number;bars:number;active:number;missing:number;min:number|null;p50:number|null;p90:number|null;p95:number|null;max:number|null}>=[];
+  const daily:Array<{date:string;rows:number;stocks:number;bars:number;active:number;missing:number;firstAtOpen:number;lastAtClose:number;bothEdges:number;firstP50:number|null;firstP90:number|null;lastP10:number|null;lastP50:number|null;min:number|null;p50:number|null;p90:number|null;p95:number|null;max:number|null}>=[];
   let totalSnapshots=0,totalBars=0;
   let sample:Array<{date:string;code:string;name:string|null;open:number;high:number;low:number;close:number;first:string;last:string;count:number}>=[];
   for(let i=0;i<dates.length;i++){
@@ -98,19 +102,26 @@ async function main() {
     const counts=rows.map(r=>Number(r.snapCount)).filter(Number.isFinite);
     const active=basics.filter(b=>Boolean(b.listingDate&&b.listingDate<=date)).length;
     const seen=new Set(rows.map(r=>r.stockCode));
-    const complete=rows.filter(r=>[r.open,r.high,r.low,r.close].every(v=>v!==null&&Number.isFinite(Number(v))&&Number(v)>0));
-    for(const r of complete) appendFileSync(barsFile,[
+    const sampled=rows.filter(r=>[r.open,r.high,r.low,r.close].every(v=>v!==null&&Number.isFinite(Number(v))&&Number(v)>0));
+    const firstMinutes=rows.map(r=>timeMinutes(r.firstPollTs)).filter((v):v is number=>v!==null);
+    const lastMinutes=rows.map(r=>timeMinutes(r.lastPollTs)).filter((v):v is number=>v!==null);
+    const firstAtOpen=rows.filter(r=>r.firstPollTs<="09:35").length;
+    const lastAtClose=rows.filter(r=>r.lastPollTs>="14:55").length;
+    const bothEdges=rows.filter(r=>r.firstPollTs<="09:35"&&r.lastPollTs>="14:55").length;
+    for(const r of sampled) appendFileSync(barsFile, [
       date,r.stockCode,r.stockName,r.open,r.high,r.low,r.close,r.volume,r.amount,
-      r.floatMarketCap,r.firstPollTs,r.lastPollTs,r.snapCount,true,
+      r.floatMarketCap,r.firstPollTs,r.lastPollTs,r.snapCount,true,(r.firstPollTs<="09:35"&&r.lastPollTs>="14:55"),
     ].map(csv).join(",")+"\n");
-    const s={date,rows:counts.reduce((a,b)=>a+b,0),stocks:rows.length,bars:complete.length,
-      active,missing:Math.max(0,active-seen.size),min:quantile(counts,0),p50:quantile(counts,.5),
+    const s={date,rows:counts.reduce((a,b)=>a+b,0),stocks:rows.length,bars:sampled.length,
+      active,missing:Math.max(0,active-seen.size),firstAtOpen,lastAtClose,bothEdges,
+      firstP50:quantile(firstMinutes,.5),firstP90:quantile(firstMinutes,.9),lastP10:quantile(lastMinutes,.1),lastP50:quantile(lastMinutes,.5),
+      min:quantile(counts,0),p50:quantile(counts,.5),
       p90:quantile(counts,.9),p95:quantile(counts,.95),max:quantile(counts,1)};
     daily.push(s);
-    appendFileSync(coverageFile,[s.date,s.rows,s.stocks,s.bars,s.active,s.missing,s.min,s.p50,s.p90,s.p95,s.max].map(csv).join(",")+"\n");
+    appendFileSync(coverageFile,[s.date,s.rows,s.stocks,s.bars,s.active,s.missing,s.firstAtOpen,s.lastAtClose,s.bothEdges,s.firstP50,s.firstP90,s.lastP10,s.lastP50,s.min,s.p50,s.p90,s.p95,s.max].map(csv).join(",")+"\n");
     totalSnapshots+=s.rows; totalBars+=s.bars;
     if(i===dates.length-1){
-      const ordered=[...complete].sort((a,b)=>a.stockCode.localeCompare(b.stockCode)), n=Math.min(20,ordered.length);
+      const ordered=[...sampled].sort((a,b)=>a.stockCode.localeCompare(b.stockCode)), n=Math.min(20,ordered.length);
       for(let j=0;j<n;j++){
         const r=ordered[Math.floor(j*(ordered.length-1)/Math.max(1,n-1))];
         sample.push({date,code:r.stockCode,name:r.stockName,open:Number(r.open),high:Number(r.high),low:Number(r.low),close:Number(r.close),first:r.firstPollTs,last:r.lastPollTs,count:Number(r.snapCount)});
@@ -120,8 +131,8 @@ async function main() {
   }
 
   writeFileSync(sampleFile,[
-    "tradeDate,stockCode,stockName,proxyOpen,high,low,close,firstPollTs,lastPollTs,snapCount,actualOpen,actualHigh,actualLow,actualClose",
-    ...sample.map(r=>[r.date,r.code,r.name,r.open,r.high,r.low,r.close,r.first,r.last,r.count,"","","",""].map(csv).join(",")),
+    "tradeDate,stockCode,stockName,proxyOpen,high,low,close,firstPollTs,lastPollTs,snapCount,sessionEdgeCovered,actualOpen,actualHigh,actualLow,actualClose",
+    ...sample.map(r=>[r.date,r.code,r.name,r.open,r.high,r.low,r.close,r.first,r.last,r.count,(r.first<="09:35"&&r.last>="14:55"),"","","",""].map(csv).join(",")),
   ].join("\n")+"\n");
   const refs=references(refFile);
   const errors=sample.flatMap(r=>{const actual=refs.get(r.date+"|"+r.code);return actual?[(r.open/actual-1)*100]:[];});
@@ -130,20 +141,21 @@ async function main() {
   const avgStocks=daily.reduce((a,s)=>a+s.stocks,0)/daily.length;
   const minStocks=Math.min(...daily.map(s=>s.stocks)),maxStocks=Math.max(...daily.map(s=>s.stocks));
   const missingTotal=daily.reduce((a,s)=>a+s.missing,0);
+  const firstEdgeTotal=daily.reduce((a,s)=>a+s.firstAtOpen,0),lastEdgeTotal=daily.reduce((a,s)=>a+s.lastAtClose,0),bothEdgeTotal=daily.reduce((a,s)=>a+s.bothEdges,0);
   const p50=daily.map(s=>s.p50).filter((x):x is number=>x!==null);
   const p90=daily.map(s=>s.p90).filter((x):x is number=>x!==null);
   const report=[
-    "# IntradaySnap -> DailyBarAll aggregation validation","",
+    "# IntradaySnap -> sampled daily-bar proxy validation","",
     "- Range: "+start+" to "+end,
     "- Trading days: "+dates.length,
     "- Snapshot rows: "+totalSnapshots.toLocaleString("en-US"),
-    "- Complete OHLC bars: "+totalBars.toLocaleString("en-US"),
+    "- Sampled proxy bars (not official OHLC): "+totalBars.toLocaleString("en-US"),
     "- Average snapshot stocks/day: "+fmt(avgStocks,1)+"; daily min/max: "+minStocks+"/"+maxStocks,
     "- Missing rows vs current active StockBasic proxy: "+missingTotal.toLocaleString("en-US")+" stock-days","",
     "## Aggregation rules","",
-    "- open = earliest pollTs price (proxy only; not the exchange open).",
-    "- high/low = max/min sampled price; polling can miss true intraday extremes.",
-    "- close = latest pollTs price; it can differ from official close if last poll precedes the close.",
+    "- open = earliest observed pollTs price (proxy only; not the exchange open; first poll may occur after the stock enters the event-filtered universe).",
+    "- high/low = max/min of observed event-filtered samples; these are not guaranteed daily high/low.",
+    "- close = latest observed pollTs price; it can differ from official close if the stock stops meeting the filter before close.",
     "- volume/amount = latest snapshot value. Prisma schema documents these as cumulative intraday totals; summing poll snapshots would double-count.",
     "- floatMarketCap = latest snapshot value.",
     "- No forward fill: a no-snapshot stock-day produces no bar.","",
@@ -152,16 +164,20 @@ async function main() {
     "| Trading days | "+dates.length+" |","| Average stocks/day | "+fmt(avgStocks,1)+" |",
     "| Daily stocks min/max | "+minStocks+" / "+maxStocks+" |",
     "| Missing active-basic proxy stock-days | "+missingTotal.toLocaleString("en-US")+" |",
+    "| First sample <=09:35 (stock-days) | "+firstEdgeTotal.toLocaleString("en-US")+" |",
+    "| Last sample >=14:55 (stock-days) | "+lastEdgeTotal.toLocaleString("en-US")+" |",
+    "| Both session edges observed (stock-days) | "+bothEdgeTotal.toLocaleString("en-US")+" |",
     "| Across-day range of per-stock count P50 | "+fmt(p50.length?Math.min(...p50):null)+" / "+fmt(p50.length?Math.max(...p50):null)+" |",
     "| Across-day range of per-stock count P90 | "+fmt(p90.length?Math.min(...p90):null)+" / "+fmt(p90.length?Math.max(...p90):null)+" |","",
-    "Per-day row counts and per-stock snapshot-count min/P50/P90/P95/max are in coverage-by-day.csv.","",
+    "Per-day row counts, first/last poll-time edge coverage, and per-stock snapshot-count min/P50/P90/P95/max are in coverage-by-day.csv.","",
     "## 20-stock Tencent/Eastmoney check","",
-    "open-price-check-20.csv lists 20 deterministic stocks from the final trading day, proxy OHLC and first/last poll times. Fill actualOpen/actualHigh/actualLow/actualClose from Tencent or Eastmoney.","",
+    "open-price-check-20.csv lists 20 deterministic stocks from the final trading day, sampled proxy OHLC and first/last poll times. Fill actualOpen/actualHigh/actualLow/actualClose from Tencent or Eastmoney. A single snapshot can produce identical proxy OHLC; these are not complete exchange OHLC bars.","",
     "## Earliest-snapshot open error","",
     refFile
       ? "Matched actualOpen n="+errors.length+"; signed mean="+fmt(signed,3)+"%; mean absolute="+fmt(meanAbs,3)+"%; absolute median="+fmt(quantile(abs,.5),3)+"%; P90="+fmt(quantile(abs,.9),3)+"%; P95="+fmt(quantile(abs,.95),3)+"%; max="+fmt(abs.length?Math.max(...abs):null,3)+"%."
       : "Not measured: no actual-open reference supplied. After manual verification, provide CSV columns tradeDate,stockCode,actualOpen and rerun with --reference-file. Do not assume proxyOpen is an acceptable execution price.","",
     "## Suspension and gaps","",
+    "The collector filters each poll to stocks meeting abnormal-move/event criteria; it is not an unconditional all-stock feed. A stock may first appear after the open or disappear before the close. first/last edge counts are only timestamp coverage and do not prove continuous sampling or true daily high/low.","",
     "missingActiveBasic is only a proxy based on current StockBasic(status=active) and listingDate; it cannot distinguish suspension, delisting/status changes, universe mismatch or collection failure. Missing days are not forward-filled and must remain unavailable in downstream signals/execution.","",
     "## Scope and limitations","",
     "This hosted environment cannot connect to the user's local PostgreSQL, so this commit contains the aggregation/validation script but no claim that it has been run against the 220-day database. Run locally to generate the actual report. IntradaySnap alone cannot reconstruct true next-day open; if proxy-open error is material, use a separately verified official daily-bar open series for T+1 execution.","",
