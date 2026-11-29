@@ -140,7 +140,7 @@ function signalsB(rows:TrendFeature[],history:Map<string,TrendFeature[]>,market:
   return rows.filter(r=>{
     const h=history.get(r.stockCode)??[],last5=h.slice(-5),cap=r.floatMarketCap??NaN;
     const [vLo,vHi]=rollingBand(h.map(x=>x.volumeRatio),0.6,0.95,p.vrMin,p.vrMax);
-    return score(r)>0&&Number.isFinite(cap)&&cap>=50e8&&cap<=500e8&&!r.isSt&&!r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&
+    return h.length>=60&&score(r)>0&&Number.isFinite(cap)&&cap>=50e8&&cap<=500e8&&!r.isSt&&!r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&
       r.close>r.ma20&&r.ma20>r.ma60&&r.ma20Slope10>0&&r.return20>=p.return20Min&&r.return20<=p.return20Max&&
       r.volumeRatio>=vLo&&r.volumeRatio<=vHi&&r.close>=r.high20Close*p.highCloseRatio&&
       ![...last5,r].some((x,i,a)=>i>0&&x.close/a[i-1].close-1 < -0.07);
