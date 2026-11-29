@@ -1,6 +1,6 @@
 # 趋势战法回测报告
 
-本报告由 `bun run backtest:trend all` 生成。运行时结果写入被 gitignore 的 `data/trend-backtest/`，每条战法分别输出 JSON、Markdown 和每日覆盖率 CSV；`summary.json` 汇总四条战法。
+本报告由 `bun run backtest:trend all` 生成。运行时结果写入被 gitignore 的 `data/trend-backtest/`；成功完成的战法分别输出 JSON、Markdown 和每日覆盖率 CSV。任一战法启动阻断或运行失败时，CLI 会继续处理其余战法，并在 `summary.json` 中记录各策略的 `OK`、`BLOCKED` 或 `ERROR` 状态；阻断策略不会生成收益报告。
 
 ## 固定口径
 
@@ -32,7 +32,7 @@
 
 - **当前库不可产出收益结论。** `src/lib/collector/collect.ts` 的 `DailyStock` 写入只覆盖涨停/炸板/跌停池内股票；历史 `floatMarketCap` 来自这些池子记录，最新日才回退全市场快照。`DailyBarAll` 只有 OHLCV/成交额，不含流通市值；当前仓库没有可用的历史全市场流通市值数据源。因此全窗口市值覆盖率低于 90% 时，程序启动即阻断。该阻断、`BLOCKED` 状态或没有生成交易，均不得解读为策略表现；在补齐可信历史市值前，不得发布收益、胜率、回撤或策略优劣结论。
 - 历史 `firstLimitTime` 等盘中字段为 MISSING，不作为任何策略信号条件。B 策略只使用库内题材/连板/情绪派生字段。
-- 220 日窗口不等于 220 个有效样本日；覆盖率 CSV 是判断回测是否有足够数据的依据。
+- 220 日窗口不等于 220 个有效样本日。启动预检阻断时，以 `summary.json` 中的错误信息及覆盖率样例日期定位数据欠账；只有通过预检并成功完成的策略才会生成覆盖率 CSV。
 - `StockBasic.status` 是当前状态，不是历史状态；退市股无法按历史时点恢复，存在幸存者偏差。
 - `DailyBarAll` 为前复权数据，复权因子在除权除息日前后变化时，基于前复权价推算的理论涨跌停价可能偏离真实交易所限价；这部分不能仅靠现有字段完全消除。
 
