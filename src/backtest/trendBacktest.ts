@@ -78,7 +78,6 @@ function buildFeatures(bars:TrendBar[]){
         ma60Slope10:old60.length===60?pct(ma60,avg(old60.map(x=>x.close))):0,
         volumeRatio:s20.length===20?b.volume/avg(s20.map(x=>x.volume)):0,rps60:0,
         return5:window(5).length===5?pct(b.close,window(5)[0].close):0,
-        return5:window(5).length===5?pct(b.close,window(5)[0].close):0,
         return20:s20.length===20?pct(b.close,s20[0].close):0,
         return60:s60.length===60?pct(b.close,s60[0].close):0,
         amplitude20:s20.length===20?Math.max(...s20.map(x=>x.high))/Math.min(...s20.map(x=>x.low))-1:Infinity,
@@ -86,7 +85,7 @@ function buildFeatures(bars:TrendBar[]){
         high60:s60.length?Math.max(...s60.map(x=>x.high)):0,
         low20:s20.length?Math.min(...s20.map(x=>x.low)):0,isOneWord:oneWord,
         isLimitUp:Math.abs(b.close-prevClose*(1+rate))<=0.01,
-        isLimitDown:Math.abs(b.close-prevClose*(1-rate))<=0.011};
+        isLimitDown:Math.abs(b.close-prevClose*(1-rate))<=0.01};
       const a=byDate.get(b.tradeDate)??[];a.push(f);byDate.set(b.tradeDate,a);
     }
   }
