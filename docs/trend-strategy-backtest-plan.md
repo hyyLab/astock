@@ -1,5 +1,7 @@
 # 趋势战法首批回测方案（轮次 1 / PLAN）
 
+> **轮次 2 规则确认（2026-11-29）**：A/C 以主控提供的候选清单覆盖原方案旧版中与候选清单不一致的过滤条件；B 沿用本节方案 §2.2 的完整量化规则；D 严格以本方案 §2.4 为准（大盘前 20% / 中盘 50% / 小盘后 30%）。
+
 > 项目：`prj-1795944658316-yhpm / 趋势战法回测`
 > 仓库 / 分支：`hyyLab/astock` · `feat/trend-strategies`，基线 HEAD `dd2c72d`
 > 本轮独立读取远端分支重做，产出即方案本体；只定口径与规则，本轮不实现代码、不产出收益结论。
@@ -38,15 +40,15 @@
 - **主统计窗口 = 最近 220 个交易日**：与 `scripts/backfill-history.ts:31-32` 的 `target = dates.slice(-220)` 及现有 4 个打板战法的历史窗口对齐，保证互补性比较同窗。
 - **预热窗口 = 之前 80 个交易日**：仅用于计算 `ma60 / ma20Slope10 / high60 / rps60 / return60`，**不产生交易、不计入净值**。读取总量 = 300 根/股；`dates` 截后 220 根进入 `runCore`。
 - 价格序列统一取 `DailyBarAll` 前复权 OHLCV。`docs/trend-strategies-daily-bars.md` 已注明前复权价适合特征但**不等于历史真实成交价**：首批回测接受该近似，并把「不复权开盘价 / 供应商校验开盘价」列为敏感性项（§6）；严禁使用 `IntradaySnap` 聚合代理 open 作为成交价。
-- 每个交易日先报告数据覆盖率 `有日线股票数 / StockBasic(status=active) 数`，覆盖率 <90% 的日期标 `data_gap`，该日信号与交易全部作废并在结果中列出。
+- 每个交易日报告日线覆盖率和市值非空率，分母均为当日 `StockBasic(status=active)` 且非 ST 股票数；任一低于 90% 标记 `data_gap`，该日不产生信号、不执行买卖。已有仓位只按个股当日可用日线盯市，缺行沿用最近收盘；data_gap 日期不计入有效交易日门槛。
 
 ### 1.2 成交模型
 
 - **T 日收盘计算信号 → T+1 开盘价成交**（引擎 `pendingEntries/pendingExits` 已实现，不引入未来函数、遵守 T+1）。
-- 买入可执行条件：`!isSuspended && !isOneWord && !isLimitUp && |open - prevClose×(1+limitRate)| > 0.01`（涨停开盘买不进）。
-- 卖出可执行条件：`!isSuspended && !isOneWord && !isLimitDown && |open - prevClose×(1-limitRate)| > 0.011`（跌停开盘卖不出）。
+- T 日信号过滤：收盘涨停/跌停标的均不入场；T+1 买入可执行条件：`!isSuspended && !isOneWord && |open - prevClose×(1+limitRate)| > 0.01`（只按成交时的开盘价是否封在涨停价判断，不用收盘涨停标记反推开盘不可买）。
+- T+1 卖出可执行条件：`!isSuspended && !isOneWord && |open - prevClose×(1-limitRate)| > 0.011`（只按开盘价是否封在跌停价判断；若开盘可卖、盘中随后跌停，仍按开盘成交）。
 - 出场信号在 T 日收盘触发，T+1 开盘执行；不可成交则挂起顺延，最多 2 个交易日，超过则撤单并按最近可用收盘估值，记 `exitReason=unfillable_timeout`。
-- 涨跌停幅度 `limitRate`：主板 10%、创业/科创 20%、北交 30%、ST 5%（引擎 `limitRate()` 已实现，含 ±0.01 容差）。
+- 涨跌停幅度 `limitRate`：主板 10%、创业/科创 20%、北交 30%（含 4/8/92 开头代码）、ST 5%（ST 标的另按过滤规则剔除）；开盘价与理论涨跌停价比较，容差 0.01。前复权因子在除权除息日前后变化时，理论限价可能偏离真实交易所限价，属于当前数据字段的残余限制。
 - 期末仍持仓：按最后交易日收盘估值平仓，记 `exitReason=样本期末按收盘估值`（引擎已实现），避免悬空仓位。
 
 ### 1.3 剔除规则（信号与成交两处都要过）
@@ -95,16 +97,16 @@
 
 ### 2.1 A `A_BREAKOUT_60` — 60 日新高突破 + 市值分层
 
-**入场**（T 收盘算，全部 AND）：
-1. 市场：`market.breadthAboveMa20 >= 0.45`（当日全市场 `close>ma20` 占比，横截面派生）。
-2. 该股此前 60 根日线齐全；`close / max(此前60根 high) ∈ (1, 1.03]`（贴新高，不追大阳）。
-3. 当日涨幅 `close/prevClose-1 < 0.095`（非涨停可买）。
-4. `volumeRatio ∈ [vLo, vHi]`，其中 `[vLo,vHi]=rollingBand(此前60日 volumeRatio, 0.60, 0.95, 1.5, 4.0)`；样本 <20 根回退 `[1.5, 4.0]`。
-5. `ma20 > ma60` 且 `ma60Slope10 > 0`；`close > ma20`；`amplitude20 <= 0.35`。
-6. `floatMarketCap ∈ [50e8, 800e8]` 且 ≥ 当日全市场市值 20% 分位；通过 §1.3 全部剔除项。
-7. 排序 `rps60` 降序，按仓位上限取前 N。
+> 轮次 2 规则按 2026-11-29 主控合并候选清单校准；不再叠加旧版的市场宽度、MA60 斜率、振幅分位过滤。
 
-**出场**（T 收盘触发，T+1 开盘卖，任一）：`close < ma20`；或 `close < signalClose×0.95`；或持有 ≥5 日且连续 5 日未再创收盘新高；或 `volumeRatio >= 5 && close < open`（放量滞涨）；或持有 ≥20 交易日。
+**入场**（T 收盘算，全部 AND）：
+1. 该股此前 60 根日线齐全；`close / max(此前60根 high) ∈ (1, 1.03]`。
+2. 当日涨幅 `close/prevClose-1 < 0.095`。
+3. `volumeRatio ∈ [vLo, vHi]`，`[vLo,vHi]=rollingBand(此前60日 volumeRatio, 0.60, 0.95, 1.5, 4.0)`；样本 <20 根回退 `[1.5, 4.0]`。
+4. `ma20 > ma60` 且 `close > ma20`；`floatMarketCap ∈ [50e8, 800e8]`。
+5. 通过 §1.3 全部剔除项；按 `rps60` 降序，按仓位上限取前 N。
+
+**出场**（T 收盘触发，T+1 开盘卖，任一）：`close < ma20`；或 `close < signalClose×0.95`；或持有 ≥5 日且连续 5 日未再创收盘新高；或持有 ≥20 交易日。
 
 **适合阶段**：修复后段 / 升温初段。**最大失效风险**：A 股假突破多，次日高开滑点吃掉 alpha；60 日新高信号在量化资金下自相关变弱。
 
@@ -122,20 +124,20 @@
 
 **适合阶段**：升温→高潮的题材扩散期（龙头一字买不进，中军是唯一可成交仓位，与打板互补最强）。**最大失效风险**：龙头断板后中军补跌更晚更急，T+1 无法当日止损；题材规则归类错误会把无关票纳入。
 
-### 2.3 C `C_PULLBACK_MA10` — 缩量回踩 MA10 不破（新增）
+### 2.3 C `C_PULLBACK_MA10` — 均线多头 + MA20 缩量回踩（轮次 2 校准）
+
+> 保留 `C_PULLBACK_MA10` ID 兼容既有调用；按主控候选清单，实际回踩参考线是 MA20，而不是 MA10。
 
 **入场**（T 收盘算，全部 AND）：
-1. 该股此前 ≥60 根日线；通过 §1.3 全部剔除项；`floatMarketCap ∈ [30e8, 500e8]` 且 ≥ 当日全市场市值 20% 分位。
-2. 趋势前置：`close > ma60`；`ma20 > ma60`；`ma20Slope10 >= 0.03`。
-3. 资金基因：此前 60 根内 `isLimitUp` 至少 1 次。
-4. 回踩窗口：近 3–8 根内存在 `low ∈ [ma10×0.96, ma10×1.02]`；回踩窗口内每日 `close/prevClose-1 > -0.07`。
-5. 缩量：回踩日 `volumeRatio <= 0.7`；确认日（T 日）`volumeRatio <= 0.8`。
-6. 确认日：`close > prevClose` 且 `close > ma10`，且 `close/prevClose-1 ∈ [0.01, 0.06]`。
-7. 排序 `rps60` 降序，最多取 3 只（配合 5 仓上限）。
+1. 该股此前 ≥60 根日线；通过 §1.3 全部剔除项；`floatMarketCap ∈ [30e8, 500e8]`。
+2. 趋势前置：`close > ma60`；`ma20 > ma60`；`ma20Slope10 > 0`。
+3. 回踩窗口：此前第 3–8 根日线内存在 `low ∈ [ma20×0.98, ma20×1.02]`；该回踩日 `volumeRatio <= 0.7`；回踩窗口内每日 `close/prevClose-1 > -0.07`。
+4. 确认日（T 日）：`close > open` 且 `close > ma10`、`close > ma20`。
+5. 排序 `rps60` 降序，最多取 3 只（配合 5 仓上限）。
 
-**出场**：`close < ma20` 连续 2 日（计数器）；或 `close <= highClose×0.93`（最高收盘回撤 7%）；或长上影 `(high-max(open,close))/(high-low) >= 0.6` 且 `volumeRatio >= 2`；或单日跌幅 <-7% 且 `volumeRatio > 2`；或持有 ≥15 交易日。
+**出场**：`close < ma20` 连续 2 日（计数器）；或 `close <= highClose×0.93`（最高收盘回撤 7%）；或持有 ≥20 交易日。
 
-**适合阶段**：升温中段、主线二波、修复轮动市；高潮末期禁用（回踩即破位）。**最大失效风险**：前期连板妖股「二波」常不成立，回踩走 A 字杀；成交量分布跨制度周期漂移，固定 `0.7/0.8` 须用滚动分位替代验证。
+**适合阶段**：牛市初中期、主线二波；震荡市假信号较多。**最大失效风险**：前期妖股「二波」可能不成立，回踩直接 A 字杀；固定量能阈值跨制度周期可能失效。
 
 ### 2.4 D `D_SIZE_RPS_ROTATION` — 市值分层 + RPS60 风格轮动（新增，周频）
 
@@ -159,7 +161,7 @@
 |---|---|---|
 | `open/high/low/close/volume/amount` | `DailyBarAll` (`prisma/schema.prisma:496`) | 东财 `push2his` 前复权；volume 手、amount 元；主键 `(tradeDate,stockCode)` |
 | `tradeDate` 序列 | `DailyBarAll` 去重排序 ∩ `DailyMarket.tradeDate` | 交易日日历以指数/市场表为准，缺日线日为停牌/缺失 |
-| `floatMarketCap` | `DailyBarAll.floatMarketCap`（若列存在）→ 回退 `DailyStock.floatMarketCap` → 回退 `IntradaySnap` 末快照仅作参考 | 引擎 `loadTrendData()` 已实现；**缺市值样本直接不参与策略**，禁止估算 |
+| `floatMarketCap` | 仅 `DailyStock.floatMarketCap` | `DailyBarAll` schema 不含该列；不读取 `IntradaySnap` 补值；NULL 不估算，按覆盖率护栏处理 |
 | `stockName / listingDate / status` | `StockBasic` | ST、次新、退市判定 |
 | `limitUpCount / brokenCount` | `DailyMarket` | 市场宽度、炸板率 |
 | `highestBoard / sentimentStage / sentimentTemperature` | `SentimentDaily` | B 的梯队条件、分阶段标签 |
