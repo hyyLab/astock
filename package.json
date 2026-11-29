@@ -17,7 +17,8 @@
     "db:reset": "prisma migrate reset",
     "aggregate:intraday-bars": "bun scripts/aggregate-intraday-bars.ts",
     "collect:daily-bars": "bun scripts/collect-daily-bars.ts",
-    "import:daily-bars": "bun scripts/import-daily-bars.ts"
+    "import:daily-bars": "bun scripts/import-daily-bars.ts",
+    "backtest:trend": "bun scripts/run-trend-backtest.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
