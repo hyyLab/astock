@@ -144,6 +144,7 @@ function summarizeBucket(bucket: (typeof BUCKETS)[number], signalN: number, rows
 }
 
 export async function getSealStrengthBacktest(shared?: { limitUps: LimitUp[]; boardHistory: BoardHistory[] }): Promise<SealStrengthBacktest> {
+  const sqlStartedAt = Date.now();
   const [calendar, limitUps, boardHistory] = await Promise.all([
     prisma.dailyMarket.findMany({
       select: { tradeDate: true },
@@ -237,7 +238,7 @@ export async function getSealStrengthBacktest(shared?: { limitUps: LimitUp[]; bo
   const dailyStockByKey = new Map(
     dailyStocks.map((row) => [`${row.tradeDate}|${row.stockCode}`, row]),
   );
-  console.info("[strategies] sealStrength SQL rows", { returnedRows: calendar.length + limitUps.length + boardHistory.length + dailyStocks.length, rowCounts: { calendar: calendar.length, limitUp: limitUps.length, boardHistory: boardHistory.length, dailyStockPairs: dailyStocks.length } });
+  console.info("[strategies] sealStrength SQL rows", { elapsedMs: Date.now() - sqlStartedAt, returnedRows: calendar.length + limitUps.length + boardHistory.length + dailyStocks.length, rowCounts: { calendar: calendar.length, limitUp: limitUps.length, boardHistory: boardHistory.length, dailyStockPairs: dailyStocks.length } });
 
   for (const [tradeDate, candidates] of candidateByDate) {
     const nextDate = nextDateByDate.get(tradeDate);
