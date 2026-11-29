@@ -14,6 +14,7 @@
 // ============================================================
 
 import { Prisma } from "@prisma/client";
+import type { BoardHistory, LimitUp } from "@prisma/client";
 import { db as prisma } from "@/lib/db";
 import { loadDailyStockByPairs, type DailyStockPair } from "@/lib/services/dailyStockPairs";
 
@@ -142,13 +143,13 @@ function summarizeBucket(bucket: (typeof BUCKETS)[number], signalN: number, rows
   };
 }
 
-export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
+export async function getSealStrengthBacktest(shared?: { limitUps: LimitUp[]; boardHistory: BoardHistory[] }): Promise<SealStrengthBacktest> {
   const [calendar, limitUps, boardHistory] = await Promise.all([
     prisma.dailyMarket.findMany({
       select: { tradeDate: true },
       orderBy: { tradeDate: "asc" },
     }),
-    prisma.limitUp.findMany({
+    shared ? Promise.resolve(shared.limitUps) : prisma.limitUp.findMany({
       select: {
         tradeDate: true,
         stockCode: true,
@@ -158,7 +159,7 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
         boardCount: true,
       },
     }),
-    prisma.boardHistory.findMany({
+    shared ? Promise.resolve(shared.boardHistory) : prisma.boardHistory.findMany({
       select: { tradeDate: true, stockCode: true, boardCount: true },
       orderBy: { tradeDate: "asc" },
     }),
@@ -223,6 +224,7 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
     }
   }
 
+  const pairSqlStartedAt = Date.now();
   const dailyStocks = await loadDailyStockByPairs<{
     tradeDate: string;
     stockCode: string;
@@ -231,9 +233,11 @@ export async function getSealStrengthBacktest(): Promise<SealStrengthBacktest> {
     low: number;
     close: number;
   }>(Prisma.sql`d.open, d.high, d.low, d.close`, pairs);
+  console.info("[strategies] sealStrength DailyStock SQL", { elapsedMs: Date.now() - pairSqlStartedAt, returnedRows: dailyStocks.length });
   const dailyStockByKey = new Map(
     dailyStocks.map((row) => [`${row.tradeDate}|${row.stockCode}`, row]),
   );
+  console.info("[strategies] sealStrength SQL rows", { returnedRows: calendar.length + limitUps.length + boardHistory.length + dailyStocks.length, rowCounts: { calendar: calendar.length, limitUp: limitUps.length, boardHistory: boardHistory.length, dailyStockPairs: dailyStocks.length } });
 
   for (const [tradeDate, candidates] of candidateByDate) {
     const nextDate = nextDateByDate.get(tradeDate);

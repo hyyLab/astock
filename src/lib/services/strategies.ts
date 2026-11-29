@@ -83,12 +83,16 @@ function wilsonInterval(successes: number, trials: number): { lower: number; upp
 }
 
 export async function getStrategyBundle(): Promise<StrategyBundle> {
-  const [bh, lu, sd, sealStrength, sectorFirstSeal] = await Promise.all([
+  const sqlStartedAt = Date.now();
+  const [bh, lu, sd] = await Promise.all([
     prisma.boardHistory.findMany({ orderBy: { tradeDate: "asc" } }),
     prisma.limitUp.findMany({ orderBy: { tradeDate: "asc" } }),
     prisma.sentimentDaily.findMany({ orderBy: { tradeDate: "asc" } }),
-    getSealStrengthBacktest(),
-    getSectorFirstSealBundle(),
+  ]);
+  console.info("[strategies] shared SQL", { elapsedMs: Date.now() - sqlStartedAt, returnedRows: bh.length + lu.length + sd.length, rowCounts: { boardHistory: bh.length, limitUp: lu.length, sentimentDaily: sd.length } });
+  const [sealStrength, sectorFirstSeal] = await Promise.all([
+    getSealStrengthBacktest({ limitUps: lu, boardHistory: bh }),
+    getSectorFirstSealBundle(lu),
   ]);
 
   const dates = [...new Set(bh.map((r) => r.tradeDate))].sort();

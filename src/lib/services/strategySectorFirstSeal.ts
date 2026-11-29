@@ -10,6 +10,7 @@
 
 import { db as prisma } from "@/lib/db";
 import { Prisma } from "@prisma/client";
+import type { LimitUp } from "@prisma/client";
 import { loadDailyStockByPairs, type DailyStockPair } from "@/lib/services/dailyStockPairs";
 
 /** Wilson score interval for binomial proportion (default 95%). */
@@ -186,8 +187,9 @@ function legFromDs(ds: DailyStockLite): EventLeg | null {
  * 3) 其余有效时间的涨停股为「跟风」；跟风在事件内先平均，再跨事件汇总
  * 4) 次日指标来自 DailyStock（open/high/low/close/prevClose/changePct）
  */
-export async function getSectorFirstSealBundle(): Promise<SectorFirstSealBundle> {
-  const limitUps: LimitUpLite[] = await prisma.limitUp.findMany({
+export async function getSectorFirstSealBundle(sharedLimitUps?: LimitUp[]): Promise<SectorFirstSealBundle> {
+  const sqlStartedAt = Date.now();
+  const limitUps: LimitUpLite[] = sharedLimitUps ?? await prisma.limitUp.findMany({
     orderBy: [{ tradeDate: "asc" }, { stockCode: "asc" }],
     select: {
       tradeDate: true,
@@ -264,6 +266,7 @@ export async function getSectorFirstSealBundle(): Promise<SectorFirstSealBundle>
     }
   }
 
+  const pairSqlStartedAt = Date.now();
   const dailyStocks = await loadDailyStockByPairs<{
     tradeDate: string;
     stockCode: string;
@@ -274,11 +277,13 @@ export async function getSectorFirstSealBundle(): Promise<SectorFirstSealBundle>
     prevClose: number | null;
     changePct: number;
   }>(Prisma.sql`d.open, d.high, d.low, d.close, d."prevClose", d."changePct"`, pairs);
+  console.info("[strategies] sectorFirstSeal DailyStock SQL", { elapsedMs: Date.now() - pairSqlStartedAt, returnedRows: dailyStocks.length });
   const dsMap = new Map<string, DailyStockLite>();
   for (const r of dailyStocks) {
     dsMap.set(dsKey(r.tradeDate, r.stockCode), r as DailyStockLite);
   }
 
+  console.info("[strategies] sectorFirstSeal SQL rows", { elapsedMs: Date.now() - sqlStartedAt, returnedRows: limitUps.length + dailyStocks.length, rowCounts: { limitUp: limitUps.length, dailyStockPairs: dailyStocks.length } });
   const firstLegs: EventLeg[] = [];
   const followLegs: EventLeg[] = [];
 

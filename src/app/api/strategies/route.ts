@@ -1,4 +1,6 @@
 import { getStrategyBundle } from "@/lib/services/strategies";
+import { db as prisma } from "@/lib/db";
+import { cachedTtl } from "@/lib/cache";
 import { assembleBayesStrategyViewData } from "@/lib/bayes/assemble";
 import type { WinRateBucket } from "@/lib/bayes/empirical-prior";
 import { buildJointReturnDraws, type StrategySpec } from "@/lib/bayes/joint-returns";
@@ -103,11 +105,30 @@ function buildBayesPipeline(bundle: Awaited<ReturnType<typeof getStrategyBundle>
   };
 }
 
+const STRATEGY_CACHE_TTL_MS = 60_000;
+const inFlight = new Map<string, ReturnType<typeof buildStrategyResponse>>();
+
+async function buildStrategyResponse() {
+  const bundle = await getStrategyBundle();
+  const bayes = buildBayesPipeline(bundle);
+  return { ...bundle, bayes };
+}
+
 export async function GET() {
   try {
-    const bundle = await getStrategyBundle();
-    const bayes = buildBayesPipeline(bundle);
-    return NextResponse.json({ ...bundle, bayes });
+    const asOfStartedAt = Date.now();
+    const latest = await prisma.boardHistory.findFirst({ orderBy: { tradeDate: "desc" }, select: { tradeDate: true } });
+    const asOf = latest?.tradeDate ?? "";
+    console.info("[strategies] asOf SQL", { elapsedMs: Date.now() - asOfStartedAt, returnedRows: latest ? 1 : 0, asOf });
+    const key = "strategies:v1:" + asOf;
+    let pending = inFlight.get(key);
+    if (!pending) {
+      pending = cachedTtl(key, STRATEGY_CACHE_TTL_MS, buildStrategyResponse);
+      inFlight.set(key, pending);
+      void pending.finally(() => { if (inFlight.get(key) === pending) inFlight.delete(key); }).catch(() => undefined);
+    }
+    const response = await pending;
+    return NextResponse.json(response);
   } catch (e) {
     return NextResponse.json({ error: e instanceof Error ? e.message : "未知错误" }, { status: 500 });
   }
