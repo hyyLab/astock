@@ -143,7 +143,7 @@ function summarizeBucket(bucket: (typeof BUCKETS)[number], signalN: number, rows
   };
 }
 
-export async function getSealStrengthBacktest(shared?: { limitUps: LimitUp[]; boardHistory: BoardHistory[] }): Promise<SealStrengthBacktest> {
+export async function getSealStrengthBacktest(shared?: { limitUps: Array<{ tradeDate: string; stockCode: string; closePrice: number | null; sealAmount: number | null; floatMarketCap: number | null; boardCount: number | null }>; boardHistory: Array<{ tradeDate: string; stockCode: string; boardCount: number | null }>; }): Promise<SealStrengthBacktest> {
   const sqlStartedAt = Date.now();
   const [calendar, limitUps, boardHistory] = await Promise.all([
     prisma.dailyMarket.findMany({
@@ -209,6 +209,7 @@ export async function getSealStrengthBacktest(shared?: { limitUps: LimitUp[]; bo
           row.floatMarketCap !== undefined &&
           Number.isFinite(row.floatMarketCap) &&
           row.floatMarketCap > 0 &&
+          row.closePrice !== null &&
           Number.isFinite(row.closePrice) &&
           row.closePrice > 0
         );
@@ -270,7 +271,7 @@ export async function getSealStrengthBacktest(shared?: { limitUps: LimitUp[]; bo
         return;
       }
 
-      const base = candidate.row.closePrice;
+      const base = candidate.row.closePrice as number;
       const outcome: Outcome = {
         tradeDate,
         stockCode: candidate.row.stockCode,
