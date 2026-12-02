@@ -21,6 +21,8 @@
     "backtest:trend": "bun scripts/run-trend-backtest.ts",
     "test:trend": "bun scripts/test-trend-synthetic.ts",
     "picks:tomorrow": "bun scripts/tomorrow-picks.ts",
+    "strategies:verify-c1": "bun scripts/dev/verify-strategy-c1.ts",
+    "strategies:spike": "bun scripts/dev/spike-strategy-payload.ts",
     "perf:bench": "bun scripts/perf/bench-api.ts",
     "backtest:windows": "bun scripts/summarize-trend-windows.ts"
   },
