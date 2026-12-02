@@ -57,7 +57,7 @@ export function estimateEmpiricalPrior(input: WinRateBucket[], options: Empirica
         postMean:completeShrinkage ? mu : (alpha+b.wins)/(alpha+beta+b.n),
         includedInPriorFit:b.n>=c.minBucketN };
     });
-    const result={alpha,beta,mu,kappa,observedVar,binomialVar,vp,completeShrinkage,
+    const result:EmpiricalPriorResult={alpha,beta,mu,kappa,observedVar,binomialVar,vp,completeShrinkage,
       fallback:false,reason:null,buckets};
     try {
       // Keep valid posterior estimates even if a diagnostic invariant regresses.

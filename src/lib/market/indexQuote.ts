@@ -39,7 +39,7 @@ export async function fetchAIndexQuotes(
 ): Promise<Map<string, AIndexQuote>> {
   const out = new Map<string, AIndexQuote>();
   if (fullCodes.length === 0) return out;
-  const nameByCode = new Map(A_INDEX_CODES.map((c) => [c.fullCode, c.name]));
+  const nameByCode = new Map<string, string>(A_INDEX_CODES.map((c) => [c.fullCode, c.name]));
   const text = await fetchText(`${BASE}${fullCodes.join(",")}`, {
     referer: REFERER,
     timeoutMs: 12000,

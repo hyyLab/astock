@@ -230,7 +230,7 @@ export function detectEvents(input: DetectInput): DetectedEvent[] {
 
     const mk = (
       kind: EventKind,
-      over?: { windowPct?: number; indexPct?: number; rsPct?: number; indexWindow?: number }
+      over?: { windowPct?: number; indexPct?: number; rsPct?: number; indexWindow?: number | null }
     ): DetectedEvent => {
       const wWin = over?.windowPct !== undefined ? over.windowPct : (windowPct ?? null);
       const wIdx =

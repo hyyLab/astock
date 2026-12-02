@@ -27,6 +27,8 @@ export interface SyncClusterStock {
   themes: string[];
   firstLimitTime: string;
 }
+/** 内部聚类用：附带首封时刻换算的当日秒数（输出前会去掉） */
+type TimedClusterStock = SyncClusterStock & { secs: number };
 
 export interface SyncCluster {
   windowLabel: string; // 如 "14:23~14:24"
@@ -93,13 +95,13 @@ export function buildSyncClusters(
         industry: r.industry,
         themes,
         firstLimitTime: r.firstLimitTime!.trim(),
-        secs: toMinutes(r.firstLimitTime)! * 60 + (Number(r.firstLimitTime.slice(-2)) || 0),
+        secs: toMinutes(r.firstLimitTime!)! * 60 + (Number(r.firstLimitTime!.slice(-2)) || 0),
       };
     })
     .sort((a, b) => a.secs - b.secs || a.firstLimitTime.localeCompare(b.firstLimitTime));
 
   // 链式聚合：相邻首封间隔 ≤ gapMinutes 归为同批
-  const clusters: SyncClusterStock[][] = [];
+  const clusters: TimedClusterStock[][] = [];
   let current: (typeof timed)[number][] = [];
   for (const s of timed) {
     if (current.length === 0 || s.secs - current[current.length - 1].secs <= gap) {
@@ -122,7 +124,7 @@ export function buildSyncClusters(
         .sort((a, b) => b[1] - a[1])
         .map(([t]) => t);
 
-      const label = (x: SyncClusterStock) => x.firstLimitTime.slice(0, 5);
+      const label = (x: TimedClusterStock) => x.firstLimitTime.slice(0, 5);
       const phase = phaseOf(c[0].firstLimitTime);
       const spanSeconds = c[c.length - 1].secs - c[0].secs;
       return {
