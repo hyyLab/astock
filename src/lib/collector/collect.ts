@@ -290,7 +290,10 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
   dbOps.push((tx) => tx.limitUp.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
   dbOps.push((tx) => tx.brokenLimit.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
   dbOps.push((tx) => tx.limitDown.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
-  dbOps.push((tx) => tx.dailyStock.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
+  // CAP_BACKFILL 行（scripts/backfill-float-cap.ts 为非池内股票补的全市场行）也在本窗口内一并清掉：
+  // 池内股票集合随窗口滚动变化，否则新进池的股票写入时会与之前补的行撞唯一键，整笔采集事务失败。
+  // 窗口内非池股票的市值由采集后的日增量（backfill-float-cap --mode daily / CAP_DAILY_FILL=1）补回。
+  dbOps.push((tx) => tx.dailyStock.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: { in: ["LIVE", "CAP_BACKFILL"] } } }));
   dbOps.push((tx) => tx.boardHistory.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
   dbOps.push((tx) => tx.dailyConcept.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
   dbOps.push((tx) => tx.sentimentDaily.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));

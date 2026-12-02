@@ -92,6 +92,16 @@ async function runCollectJob(reason: string): Promise<void> {
   st.lastRunAt = new Date().toISOString();
   try {
     const s = await runCollection({ backfillDays: 10 });
+    // 可选：采集后补最近 15 个交易日的全市场流通市值（采集会清掉窗口内的 CAP_BACKFILL 行）。失败不影响采集结果。
+    if (process.env.CAP_DAILY_FILL === "1") {
+      try {
+        const { fillRecentDays, defaultHttp } = await import("@/lib/collector/floatCap");
+        const r = await fillRecentDays(defaultHttp());
+        console.log(`[scheduler] 流通市值日增量：新增 ${r.inserted} 行，补市值 ${r.updated} 行（${r.dates[0] ?? "-"}~${r.dates[r.dates.length - 1] ?? "-"}）`);
+      } catch (e) {
+        console.warn("[scheduler] 流通市值日增量失败：", e instanceof Error ? e.message : e);
+      }
+    }
     clearDataCaches();
     // 盘中采样表只留最近 3 个交易日（事件留 30 天），随每日采集滚动清理
     await pruneIntraday(3);
