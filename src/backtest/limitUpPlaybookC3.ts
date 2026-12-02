@@ -22,7 +22,7 @@ export function buildC3Plan(i:C3PlanInput):C3Plan {
   panicFloor:branch==="STOP_BROKEN"?r2(close1-.35*atr14T1):null,
   reboundExit:branch==="STOP_BROKEN"?r2(Math.min(stopS,close1+.30*atr14T1)):null,intradayStopRecovered};
 }
-export interface C3DailyBar {date:string;open:number;high:number;low:number;close:number;previousClose:number;limitRate:number;reboundFilled?:boolean;reboundFillPrice?:number|null;reboundFillTime?:string|null}
+export interface C3DailyBar {date:string;open:number;high:number;low:number;close:number;previousClose:number;limitRate:number;reboundFilled?:boolean;reboundFillPrice?:number|null;reboundFillTime?:string|null;downQueueFilled?:boolean;downQueueFillPrice?:number|null}
 export type C3ExitReason="ONE_WORD_UP_HOLD"|"ONE_WORD_DOWN_QUEUE"|"PANIC_OPEN_EXIT"|"PANIC_REBOUND_EXIT"|"PANIC_0945_MARKET_EXIT"|"OPEN_TP"|"OPEN_SL"|"OPEN_BREAKEVEN"|"INTRADAY_SL_FIRST_PROXY"|"INTRADAY_TP"|"CLOSE_PROXY"|"FORCED_T5_CLOSE";
 export interface C3Execution {status:"EXITED"|"HOLDING"|"QUEUED";reason:C3ExitReason;exitPrice:number|null;exitDate:string|null;extendedHold:boolean;sampleGroup:"T2_CLOSE_SAMPLE"|"EXTENDED_HOLD"|"NOT_T2_CLOSE";reportLabel:string;trace:string[]}
 function up(b:C3DailyBar){if(!valid(b.open,b.low,b.previousClose,b.limitRate)||b.previousClose<=0||b.limitRate<=0)return false;const p=r2(b.previousClose*(1+b.limitRate));return near(b.open,p)&&near(b.low,p);}
@@ -43,7 +43,16 @@ export function evaluateC3Execution(plan:C3Plan,days:C3DailyBar[]):C3Execution {
  }
  // Panic branch, with one-word limit-down queue before rebound logic.
  if(plan.branch==="STOP_BROKEN"){
-  if(down(b))return{status:"QUEUED",reason:"ONE_WORD_DOWN_QUEUE",exitPrice:null,exitDate:null,extendedHold:true,sampleGroup:"NOT_T2_CLOSE",reportLabel:"跌停价排队顺延",trace:[]};
+  if(down(b)){
+   const trace=["T+2 一字跌停：跌停价排队"];
+   for(let n=0;n<days.length;n++){
+    const d=days[n];
+    if(d.downQueueFilled===true&&d.downQueueFillPrice!==null&&d.downQueueFillPrice!==undefined)
+     return {status:"EXITED",reason:"ONE_WORD_DOWN_QUEUE",exitPrice:r2(d.downQueueFillPrice),exitDate:d.date,extendedHold:true,sampleGroup:"NOT_T2_CLOSE",reportLabel:"跌停价排队，后续交易日有明确成交证据",trace};
+    if(n>0)trace.push(down(d)?"后续仍一字跌停，继续排队":"后续未提供排队成交证据，仍按未成交顺延");
+   }
+   return{status:"QUEUED",reason:"ONE_WORD_DOWN_QUEUE",exitPrice:null,exitDate:null,extendedHold:true,sampleGroup:"NOT_T2_CLOSE",reportLabel:"跌停价排队顺延；无明确成交证据不假定成交",trace};
+  }
   if(plan.panicFloor===null||plan.reboundExit===null)throw new Error("Panic 参数缺失");
   if(b.open>plan.panicFloor)return done("PANIC_OPEN_EXIT",b.open,b.date,"PanicFloor 上方，开盘退出");
   if(b.reboundFilled===true&&b.reboundFillPrice!==null&&b.reboundFillPrice!==undefined&&b.reboundFillTime&&b.reboundFillTime<="09:45")return done("PANIC_REBOUND_EXIT",b.reboundFillPrice,b.date,"09:45 前反抽挂单有成交证据");
