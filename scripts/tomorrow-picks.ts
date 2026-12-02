@@ -20,12 +20,16 @@ export function picksToMarkdown(res: TomorrowPicksResult): string {
   ];
   if (res.eventCandidates.length) {
     lines.push("## 涨停/触板事件补充候选", "", "| 股票 | 事件日 | 类型 | 评分 | 量比 | T+1执行层 | 状态 |", "|---|---|---|---:|---:|---|---|");
+    for (const c of res.eventCandidates) lines.push(`| ${c.stockName}（${c.stockCode}） | ${c.eventDate} | ${c.eventKind} | ${c.score.toFixed(1)} | ${c.volumeRatio === null ? "—" : c.volumeRatio.toFixed(2)} | ${c.executionTier} | ${c.watchOnly ? "观察" : "候选"} |`);
+    lines.push("", "### 事件候选明细", "");
+    const __details: string[] = [];
     for (const c of res.eventCandidates) {
-      lines.push(`| ${c.stockName}（${c.stockCode}） | ${c.eventDate} | ${c.eventKind} | ${c.score.toFixed(1)} | ${c.volumeRatio === null ? "—" : c.volumeRatio.toFixed(2)} | ${c.executionTier} | ${c.watchOnly ? "观察" : "候选"} |`);
-      lines.push(`  - 评分构成：${Object.entries(c.scoreBreakdown).map(([k, v]) => k + " " + v).join(" / ")}；情绪调整 ${c.sentimentAdjustment} 分`);
-      for (const reason of c.reasons) lines.push("  - " + reason);
+      lines.push(`#### ${c.stockName}（${c.stockCode}）· ${c.eventDate} · ${c.eventKind} · ${c.score.toFixed(1)} 分${c.watchOnly ? " · 仅观察" : ""}`, "");
+      lines.push(`- 评分构成：${Object.entries(c.scoreBreakdown).map(([k, v]) => k + " " + v).join(" / ")}；情绪调整 ${c.sentimentAdjustment} 分`);
+      for (const reason of c.reasons) lines.push("- " + reason);
+      lines.push("");
     }
-    lines.push("", "事件候选评分是透明分档规则；T+1开盘缺口只在事件次日执行层显示，不进入事件日评分。", "");
+    lines.push("事件候选评分是透明分档规则；T+1开盘缺口只在事件次日执行层显示，不进入事件日评分。", "");
   }
   for (const p of res.picks) {
     lines.push(`## ${p.stockName}（${p.stockCode}）· ${p.strategyName} #${p.rank}${p.watchOnly ? " · 仅观察" : ""}`, "",
