@@ -486,9 +486,15 @@ headline(11, "红线：picks / lock / tsconfig / prisma / 凭据 / C1 契约零�
   const c1 = read("src/lib/services/strategyContract.ts");
   check(!c1.includes("READ_LATEST_TRADE_DATE") && !c1.includes("strategyRead"),
     "C1 契约文件零改动（C3 SQL 独立在 strategyReadSql.ts）");
-  // git diff 不含未跟踪新文件，红线检查必须用 status --porcelain 才能全覆盖。
+  // 同时覆盖两种状态：提交前（未跟踪新文件只在 status 里）与提交后
+  // （工作区干净，改动只在 3387c26..HEAD 里）。否则真机复核在干净工作区
+  // 跑本脚本时，下面的「改动清单包含 C3 文件」断言会误判失败。
   const st = spawnSync("git", ["status", "--porcelain"], { cwd: ROOT, encoding: "utf8" });
-  const changed = (st.stdout ?? "").split("\n").filter(Boolean).map((l) => l.slice(3));
+  const committed = spawnSync("git", ["diff", "--name-only", "3387c26", "HEAD"], { cwd: ROOT, encoding: "utf8" });
+  const changed = [...new Set([
+    ...(st.stdout ?? "").split("\n").filter(Boolean).map((l) => l.slice(3)),
+    ...(committed.stdout ?? "").split("\n").filter(Boolean),
+  ])];
   const bad = changed.filter((f) => /lock|tsconfig|\.env|cred|pat\b|picks|prisma\/|schema\.prisma|migration/i.test(f));
   check(bad.length === 0, `工作区无越界文件（${bad.length ? bad.join(", ") : "none"}）`);
   check(changed.includes("src/app/api/strategies/route.ts") &&
