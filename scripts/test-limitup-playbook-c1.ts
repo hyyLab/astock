@@ -65,3 +65,15 @@ assert.equal(deriveSigma(1, 10), 0.08);
 assert.equal(calculateWilderAtr14(bars.slice(0, 14)), null);
 
 console.log("C1 synthetic checks passed: seal score, proxy coverage, UNKNOWN, Wilder ATR14, sigma clamp.");
+
+
+const unavailableProxyRows: SealQualityInput[] = Array.from({ length: 4 }, (_, index) => ({
+  stockCode: `60010${index}`, sealAmount: null, floatMarketCap: 100_000_000,
+  openCount: 0, firstSealTime: "09:50", amount: 20_000_000,
+}));
+const unavailableProxy = scoreSealQualityBatch(unavailableProxyRows);
+assert.equal(unavailableProxy.coverage.proxyActivated, true);
+assert.equal(unavailableProxy.coverage.proxyEligible, 0);
+assert.equal(unavailableProxy.coverage.proxyUsed, 0);
+assert.equal(unavailableProxy.coverage.unresolved, 4);
+assert.ok(unavailableProxy.results.every((row) => row.grade === "UNKNOWN" && row.skip));

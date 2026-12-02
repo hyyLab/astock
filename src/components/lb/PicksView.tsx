@@ -88,6 +88,31 @@ function PickCard({ p }: { p: TomorrowPick }) {
   );
 }
 
+
+function EventCandidateCard({ c }: { c: TomorrowPicksResult["eventCandidates"][number] }) {
+  const gradeClass = c.c1Grade === "A" ? "text-up" : c.c1Grade === "UNKNOWN" ? "text-warn" : "text-fg2";
+  return (
+    <div className="rounded border border-border bg-card px-3 py-2 text-[12px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <a href={`#/stock/${c.stockCode}`} className="font-medium hover:text-gold">{c.stockName}</a>
+        <span className="text-dim">{c.stockCode}</span><span className="rounded bg-subtle px-1.5 py-0.5">{c.eventKind}</span>
+        <span className={`font-semibold tabular-nums ${gradeClass}`}>C1 {c.c1Grade}{c.c1Score === null ? "" : ` · ${c.c1Score}/${c.c1MaxScore}`}</span>
+        {c.skip && <span className="rounded bg-warn/10 px-1.5 py-0.5 text-warn">SKIP</span>}
+        {c.watchOnly && <span className="rounded bg-subtle px-1.5 py-0.5 text-dim">观察</span>}
+        <span className="ml-auto text-dim">{c.eventDate} · {c.recencyDays === 0 ? "当日" : "前一交易日"}</span>
+      </div>
+      <div className="mt-1 text-[11px] text-dim">收盘 {f2(c.close)}（{c.changePct >= 0 ? "+" : ""}{c.changePct.toFixed(2)}%）· 涨停价 {f2(c.limitPrice)} · 首封 {c.firstSealTime?.slice(0,5) ?? "缺失"} · 开板 {c.openCount ?? "缺失"}{c.themes.length ? " · 题材 " + c.themes.join("/") : c.industry ? " · 行业 " + c.industry : ""}</div>
+      <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-dim md:grid-cols-4">
+        <span>sealRatio: {c.sealRatio === null ? "缺失" : (c.sealRatio * 100).toFixed(2) + "%"}（{c.sealRatioSource}）</span>
+        <span>封单因子: {c.sealRatioScore ?? "缺失"}</span><span>开板因子: {c.openCountScore ?? "缺失"}</span>
+        <span>首封时间因子: {c.firstSealTimeScore ?? "缺失"}</span><span>ATR14: {c.atr14 === null ? "缺失" : f2(c.atr14)}</span>
+        <span>σ: {c.sigma === null ? "缺失" : c.sigma.toFixed(4)}</span>
+      </div>
+      <div className="mt-1 space-y-0.5 text-[11px] leading-relaxed text-fg2">{c.reasons.map((r,i)=><div key={i}>· {r}</div>)}</div>
+    </div>
+  );
+}
+
 export default function PicksView() {
   const [preset, setPreset] = useState<"optimized" | "baseline">("optimized");
   const [data, setData] = useState<TomorrowPicksResult | null>(null);
@@ -146,6 +171,19 @@ export default function PicksView() {
           {picks.length ? picks.map((p) => <PickCard key={p.strategy + p.stockCode} p={p} />) : <div className="rounded border border-dashed border-border px-3 py-2 text-[12px] text-dim">今日无候选</div>}
         </section>
       ))}
+
+
+      <section className="space-y-1.5">
+        <header className="flex flex-wrap items-baseline gap-2 text-[13px] font-medium">涨停/触板事件补充候选<span className="text-[11px] font-normal text-dim">独立于趋势 A/C/D；C1 V2.1 封板质量分级</span></header>
+        <div className="rounded border border-border bg-card px-3 py-2 text-[11px] text-dim">
+          C1 覆盖：候选 {data.eventCoverage.candidateCount} · sealRatio 直接可用 {data.eventCoverage.directAvailable} · 缺失 {data.eventCoverage.directMissing}
+          （覆盖率 {(data.eventCoverage.directCoverageRate*100).toFixed(1)}% / 缺失率 {(data.eventCoverage.directMissingRate*100).toFixed(1)}%）
+          · 代理启用 {data.eventCoverage.proxyActivated ? "是" : "否"} · 代理可用 {data.eventCoverage.proxyEligible} · 代理使用 {data.eventCoverage.proxyUsed} · 未解决 {data.eventCoverage.unresolved}
+          <br />ATR14 可用 {data.eventCoverage.atrAvailable}/{data.eventCoverage.candidateCount} · σ 可用 {data.eventCoverage.sigmaAvailable}/{data.eventCoverage.candidateCount}
+        </div>
+        {(data.eventCandidates ?? []).length ? data.eventCandidates.map(c => <EventCandidateCard key={c.eventDate+c.stockCode} c={c} />)
+          : <div className="rounded border border-dashed border-border px-3 py-2 text-[12px] text-dim">当前窗口无事件候选</div>}
+      </section>
 
       <section className="rounded border border-border bg-card p-3 text-[11px] leading-relaxed text-dim">
         {data.notes.map((n, i) => <div key={i}>· {n}</div>)}

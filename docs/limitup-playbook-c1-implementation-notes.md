@@ -30,3 +30,25 @@ The selected base commit `c3c508f` does not contain `LimitUpEventCandidate` or `
 The current `LimitUp` Prisma model exposes `sealAmount`, `amount`, and `floatMarketCap`, but no explicit seal-to-turnover-ratio field. The pure proxy path is implemented and tested when that input is supplied; wiring a live proxy requires confirming/adding the source field and its units. Also, the schema comment calls `sealAmount` “封单资金” but does not establish that it is the required first-seal-time snapshot. That source-time semantics must be verified before claiming the live field fully satisfies V2.1.
 
 The code computes the direct coverage rate on a supplied event batch; no database coverage figure is claimed in this commit because this environment has no project database access.
+
+
+## Live pipeline integration (C1)
+
+The `/api/picks` pipeline now builds a separate two-session event-candidate set from `DailyBarAll`, `LimitUp`, and `BrokenLimit`. It reads sealed-event metadata from `LimitUp` and touched-but-unsealed metadata from `BrokenLimit`; trend A/C/D selection and ranking remain unchanged. The legacy event 100-point score, sentiment adjustments, and legacy execution-tier/playbook fields are not imported. Candidate C1 fields are calculated only through `scoreSealQualityBatch`.
+
+The coverage object is calculated across the full event-candidate batch before the 20-card display cap. It includes candidate count, direct sealRatio coverage/missing rate, proxy activation/eligibility/use, unresolved count, and ATR14/σ availability. The Picks page displays the C1 grade, factor scores, σ, and coverage summary.
+
+### Data semantics and proxy limitation
+
+- Direct ratio is computed as `LimitUp.sealAmount / floatMarketCap`; the schema comments describe both as yuan, but do not prove the sampling timestamp.
+- `sealAmount` is documented only as “封单资金（元）”. Its equivalence to the required first-seal-after snapshot remains an explicit assumption for controller review.
+- `BrokenLimit` has no `sealAmount` field and therefore contributes to the direct missing rate.
+- Neither `LimitUp` nor `BrokenLimit` currently stores `sealToTurnoverRatio`. If direct missing rate exceeds 30%, the C1 module activates the proxy path, but proxy eligible/used remain zero until a verified source is supplied. No proxy is fabricated from unrelated fields.
+- No schema migration or collector change is included.
+
+### Verification status
+
+- The C1 synthetic assertions were executed with Node.js 22 against the C1 calculation module logic: direct scoring, proxy threshold/0.5 weight, UNKNOWN/SKIP, Wilder ATR14, and σ clamp all passed.
+- The full repository test script and typecheck were not run in the project workspace.
+- This environment has no connection to the project's PostgreSQL database. Consequently no real DB coverage numbers are claimed here; the live API and Picks UI expose those figures when run in the application environment. The main controller must review the runtime coverage and the `sealAmount` timing assumption before C1 acceptance.
+- C2 remains out of scope until C1 review is approved.
