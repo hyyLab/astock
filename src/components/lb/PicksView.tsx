@@ -88,6 +88,30 @@ function PickCard({ p }: { p: TomorrowPick }) {
   );
 }
 
+function EventCandidateCard({ c }: { c: TomorrowPicksResult["eventCandidates"][number] }) {
+  return (
+    <div className="rounded border border-border bg-card px-3 py-2 text-[12px]">
+      <div className="flex flex-wrap items-center gap-2">
+        <a href={`#/stock/${c.stockCode}`} className="font-medium hover:text-gold">{c.stockName}</a>
+        <span className="text-dim">{c.stockCode}</span>
+        <span className="rounded bg-subtle px-1.5 py-0.5">{c.eventKind}</span>
+        <span className="font-semibold tabular-nums">评分 {c.score.toFixed(1)}/100</span>
+        {c.watchOnly && <span className="rounded bg-warn/10 px-1.5 py-0.5 text-warn">观察</span>}
+        <span className="ml-auto text-dim">{c.eventDate} · {c.recencyDays === 0 ? "当日主窗口" : "前一交易日降权"}</span>
+      </div>
+      <div className="mt-1 text-[11px] text-dim">
+        收盘 {f2(c.close)}（{c.changePct >= 0 ? "+" : ""}{c.changePct.toFixed(2)}%）· 理论涨停价 {f2(c.limitPrice)} · 量比 {c.volumeRatio == null ? "缺失" : c.volumeRatio.toFixed(2) + "（" + c.volumeRatioSource + "）"}
+        {c.themes.length ? " · 题材 " + c.themes.join("/") : c.industry ? " · 行业 " + c.industry : ""}
+      </div>
+      <div className="mt-1 text-[11px]">执行层：{c.executionTier}</div>
+      <div className="mt-1 grid grid-cols-2 gap-x-3 gap-y-0.5 text-[11px] text-dim md:grid-cols-3">
+        {Object.entries(c.scoreBreakdown).map(([k, v]) => <span key={k}>{k}: {v}分</span>)}
+        <span>情绪调整: {c.sentimentAdjustment}分</span>
+      </div>
+      <div className="mt-1 space-y-0.5 text-[11px] leading-relaxed text-fg2">{c.reasons.map((r, i) => <div key={i}>· {r}</div>)}</div>
+    </div>
+  );
+}
 export default function PicksView() {
   const [preset, setPreset] = useState<"optimized" | "baseline">("optimized");
   const [data, setData] = useState<TomorrowPicksResult | null>(null);
@@ -146,6 +170,16 @@ export default function PicksView() {
           {picks.length ? picks.map((p) => <PickCard key={p.strategy + p.stockCode} p={p} />) : <div className="rounded border border-dashed border-border px-3 py-2 text-[12px] text-dim">今日无候选</div>}
         </section>
       ))}
+
+      <section className="space-y-1.5">
+        <header className="flex flex-wrap items-baseline gap-2 text-[13px] font-medium">
+          涨停/触板事件补充候选
+          <span className="text-[11px] font-normal text-dim">当日事件主窗口；前一交易日降权观察；T-2 及更早不进入默认池</span>
+        </header>
+        {(data.eventCandidates ?? []).length
+          ? (data.eventCandidates ?? []).map((c) => <EventCandidateCard key={c.eventDate + c.stockCode} c={c} />)
+          : <div className="rounded border border-dashed border-border px-3 py-2 text-[12px] text-dim">当前窗口无事件候选</div>}
+      </section>
 
       <section className="rounded border border-border bg-card p-3 text-[11px] leading-relaxed text-dim">
         {data.notes.map((n, i) => <div key={i}>· {n}</div>)}
