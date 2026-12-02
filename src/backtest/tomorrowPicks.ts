@@ -494,7 +494,13 @@ function buildLimitUpEventCandidates(
       });
     }
   }
-  return candidates.sort((a, b) => b.score - a.score || b.eventDate.localeCompare(a.eventDate) || a.stockCode.localeCompare(b.stockCode)).slice(0, 20);
+  // 同一股票若连续两日触板，只保留最近事件；不让 T-1 记录重复挤占当日主窗口。
+  const latestByStock = new Map<string, LimitUpEventCandidate>();
+  for (const candidate of candidates) {
+    const existing = latestByStock.get(candidate.stockCode);
+    if (!existing || candidate.eventDate > existing.eventDate) latestByStock.set(candidate.stockCode, candidate);
+  }
+  return [...latestByStock.values()].sort((a, b) => b.score - a.score || b.eventDate.localeCompare(a.eventDate) || a.stockCode.localeCompare(b.stockCode)).slice(0, 20);
 }
 
 export interface BuildPicksOptions {
@@ -594,6 +600,8 @@ export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions =
       opts.nextTradeDate
         ? `下一交易日按手工指定为 ${nextTradeDate}。价格为前复权序列，最新交易日即实际价。`
         : `下一交易日推断为 ${nextTradeDate}（工作日 + 历年固定节假日${inferred.skipped.length ? "，已跳过 " + inferred.skipped.join("、") : ""}）。春节/清明/端午/中秋前后请用 --next 手工指定。价格为前复权序列，最新交易日即实际价。`,
+      "涨停/触板事件候选只纳入当日主窗口与前一交易日降权层；T-2 及更早不进默认池，且与趋势 A/C/D 分组展示。",
+      "事件评分采用固定 100 分透明分档；T+1 开盘缺口不参与事件日评分。后续独立时间段验证必须同时报告次日冲高幅度与收盘正收益比例，两项目标同等重要，不得在验证段调权。",
       "三种买法里标「需人工确认」的条件（分时止跌、站稳 5 分钟、盘中量能）系统不检查，必须人工盯盘，不能当自动信号。",
       "市值缺失时按最近已知市值×价格变化估算（capEstimated=true 标注）。",
       "仅供研究学习，不构成投资建议。",
@@ -624,6 +632,7 @@ export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStr
     db.stockBasic.findMany({ select: { stockCode: true, industry: true } }),
   ]);
   const latestIndex = latestCompleteIndex(data);
+  if (latestIndex < 1) throw new Error("没有足够的完整交易日日线，无法生成涨停事件候选");
   const currentDate = data.dates[latestIndex], previousDate = data.dates[latestIndex - 1];
   const [limitRows, temperatureRows] = await Promise.all([
     db.$queryRaw<LimitUpMetaRow[]>`SELECT "tradeDate", "stockCode", "stockName", "firstLimitTime", "openCount",
