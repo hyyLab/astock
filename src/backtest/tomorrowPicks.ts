@@ -229,7 +229,7 @@ function planChase(strategy: TrendStrategyId, g: Geometry, weak: boolean): BuyPl
     skipIf: [
       `开盘或盘中直接越过 ${fmt(maxChase)}——不追，等回踩`,
       "14:30 之后才触发——尾盘突破可靠性差，留到下一交易日再看",
-      "冲高后快速回落到触发价下方（冲高回落），放弃或当天出局",
+      "冲高后快速回落到触发价下方（冲高回落）：还没买就放弃；已买入的受 T+1 限制当天不能卖，次日开盘仍在触发价下方就卖出",
       `买入后收盘跌破 ${fmt(stop)} 止损`,
     ],
   };
