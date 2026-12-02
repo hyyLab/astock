@@ -29,6 +29,8 @@
     "strategies:test-c2b": "bun scripts/dev/test-c2b.ts",
     "strategies:test-c2c": "bun scripts/dev/test-c2c.ts",
     "strategies:test-c3": "bun scripts/dev/test-c3.ts",
+    "strategies:drill-c4": "bun scripts/dev/drill-c4.ts --all",
+    "strategies:test-c4": "bun scripts/dev/test-c4.ts",
     "strategies:cli": "bun scripts/strategy-cli.ts",
     "strategies:fixtures": "bun scripts/dev/fixtures-strategy-test.ts",
     "perf:bench": "bun scripts/perf/bench-api.ts",
