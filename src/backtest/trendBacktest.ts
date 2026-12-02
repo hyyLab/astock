@@ -93,9 +93,9 @@ const DEFAULT_CONFIG:TrendConfig={initialCapital:1_000_000,feeRate:.0015,slippag
  * constants. capMin=0 means no floor (e.g. `--set capMin=0` / `--set capMin=30e8` on the CLI).
  */
 export const trendStrategyDefaults:Record<TrendStrategyId,Params>={
-  A_BREAKOUT_60:{breakoutMax:1.03,dayReturnMax:.095,vrMin:1.5,vrMax:4,noNewHighDays:5,maxHoldingDays:20,capMin:50e8,capMax:800e8},
+  A_BREAKOUT_60:{breakoutMax:1.03,dayReturnMax:.095,vrMin:1.5,vrMax:4,noNewHighDays:5,maxHoldingDays:20,capMin:20e8,capMax:800e8},
   B_LIMITUP_MIDCAP:{limitUpsMin:30,brokenRateMax:.30,themeLimitUpsMin:3,return20Min:.10,return20Max:.45,vrMin:1.2,vrMax:3.5,highCloseRatio:.92},
-  C_PULLBACK_MA10:{slopeMin:0,pullbackLow:.98,pullbackHigh:1.02,pullbackVolumeMax:.7,maxDrawdown:.07,maxHoldingDays:20,capMin:30e8,capMax:500e8},
+  C_PULLBACK_MA10:{slopeMin:0,pullbackLow:.98,pullbackHigh:1.02,pullbackVolumeMax:.7,maxDrawdown:.07,maxHoldingDays:20,capMin:20e8,capMax:500e8},
   D_SIZE_RPS_ROTATION:{rpsMin:.8,tierGap:.03,maxDrawdown:.12,volumeMin:.8,volumeMax:2.5},
 };
 export type TrendPresetId="baseline"|"optimized";
@@ -226,7 +226,7 @@ function signalA(c:StrategySignalContext,p:Params){
    volOk=r.volumeRatio>=p.vrMin&&r.volumeRatio<=p.vrMax&&(!Number.isFinite(floor)||r.volumeRatio>=floor);
   }else{const [lo,up]=rollingBand(prior.map(x=>x.volumeRatio),.6,.95,p.vrMin,p.vrMax);volOk=r.volumeRatio>=lo&&r.volumeRatio<=up;}
   return r.close/hi>1&&r.close/hi<=p.breakoutMax&&pct(r.close,prior[prior.length-1].close)<p.dayReturnMax
-   &&volOk&&r.ma20>r.ma60&&r.close>r.ma20&&capIn(r,p.capMin??50e8,p.capMax??800e8)
+   &&volOk&&r.ma20>r.ma60&&r.close>r.ma20&&capIn(r,p.capMin??20e8,p.capMax??800e8)
    &&r.rps60>=opt(p,"rpsMin")&&r.closePos>=opt(p,"closePosMin");
  }).sort((a,b)=>b.rps60-a.rps60);
 }
@@ -264,7 +264,7 @@ function signalC(c:StrategySignalContext,p:Params){
   const window=h.slice(-8),last=h[h.length-1];
   const pull=window.some((x,i)=>i>=2&&i<=7&&x.low>=x.ma20*p.pullbackLow&&x.low<=x.ma20*p.pullbackHigh&&x.volumeRatio<=p.pullbackVolumeMax
    &&(!on(p,"useHoldMa60")||x.close>=x.ma60)&&window.slice(i).every((day,j,arr)=>j===0||pct(day.close,arr[j-1].close)>-.07));
-  return capIn(r,p.capMin??30e8,p.capMax??500e8)&&r.close>r.ma60&&r.ma20>r.ma60&&r.ma20Slope10>p.slopeMin
+  return capIn(r,p.capMin??20e8,p.capMax??500e8)&&r.close>r.ma60&&r.ma20>r.ma60&&r.ma20Slope10>p.slopeMin
    &&pull&&r.close>r.open&&r.close>r.ma10&&r.close>r.ma20
    &&r.rps60>=opt(p,"rpsMin")&&r.volumeRatio>=opt(p,"confirmVolMin")&&(!on(p,"useBreakPrevHigh")||r.close>last.high);
  }).sort((a,b)=>b.rps60-a.rps60).slice(0,3);
