@@ -1,0 +1,149 @@
+"use client";
+
+// ============================================================
+// 明日选股：趋势战法 A/C/D 在最新收盘后的候选 + 三种买法价位
+//   水下低吸（回落到昨收下方支撑区）/ 横盘低吸（箱体下沿缩量）/ 突破追涨（放量站上触发价）
+// 数据：/api/picks（规则与回测同一套 select()，买法价位为规则推导，未经回测）
+// ============================================================
+
+import { useEffect, useState } from "react";
+import { RefreshCw, Crosshair, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
+import type { TomorrowPicksResult, TomorrowPick, BuyPlan } from "@/backtest/tomorrowPicks";
+
+const f2 = (x: number | null | undefined) => (x == null ? "—" : x.toFixed(2));
+const pct0 = (x: number | null | undefined) => (x == null ? "N/A" : (x * 100).toFixed(0) + "%");
+
+function regimeCls(r: string) {
+  return r === "强" ? "bg-up text-white" : r === "弱" ? "bg-down text-white" : "bg-gold text-white";
+}
+
+function PlanBox({ plan, preferred }: { plan: BuyPlan; preferred: boolean }) {
+  const price = plan.trigger !== null ? `站上 ${f2(plan.trigger)}` : plan.zoneLow !== null ? `${f2(plan.zoneLow)} – ${f2(plan.zoneHigh)}` : "—";
+  return (
+    <div className={`rounded border p-2 ${preferred ? "border-gold bg-gold/5" : "border-border bg-subtle/40"} ${plan.available ? "" : "opacity-60"}`}>
+      <div className="flex items-center justify-between text-[12px]">
+        <span className="font-medium">{plan.mode}{preferred && <span className="ml-1 text-gold">★ 首选</span>}</span>
+        <span className={plan.available ? "text-up" : "text-dim"}>{plan.available ? "可用" : "不可用"}</span>
+      </div>
+      {plan.available ? (
+        <>
+          <div className="mt-1 grid grid-cols-2 gap-x-2 text-[11px] tabular-nums">
+            <span className="text-dim">{plan.trigger !== null ? "触发价" : "买入区间"}</span><span className="text-right font-medium">{price}</span>
+            {plan.maxChase !== null && (<><span className="text-dim">最高追价</span><span className="text-right">{f2(plan.maxChase)}</span></>)}
+            <span className="text-dim">止损（收盘）</span><span className="text-right text-down">{f2(plan.stop)}</span>
+            <span className="text-dim">风险幅度</span><span className="text-right">{plan.riskPct == null ? "—" : plan.riskPct.toFixed(1) + "%"}</span>
+          </div>
+          <div className="mt-1.5 text-[11px] leading-relaxed">
+            <div className="text-dim">买入条件</div>
+            {plan.when.map((w, i) => <div key={i}>· {w}</div>)}
+            <div className="mt-1 text-dim">放弃条件</div>
+            {plan.skipIf.map((w, i) => <div key={i} className="text-fg2">· {w}</div>)}
+          </div>
+        </>
+      ) : (
+        <div className="mt-1 text-[11px] leading-relaxed text-dim">{plan.reason}</div>
+      )}
+    </div>
+  );
+}
+
+function PickCard({ p }: { p: TomorrowPick }) {
+  const [open, setOpen] = useState(p.rank === 1 && !p.watchOnly);
+  const best = p.plans.find((x) => x.mode === p.preferred);
+  const headline = !best ? "今日只观察" : best.trigger !== null ? `站上 ${f2(best.trigger)} 追，≤${f2(best.maxChase)}` : `${f2(best.zoneLow)}–${f2(best.zoneHigh)} 低吸`;
+  return (
+    <div className="rounded border border-border bg-card">
+      <button onClick={() => setOpen(!open)} className="flex w-full flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 text-left text-[12px] hover:bg-subtle">
+        <span className="w-24 shrink-0 font-medium">
+          <a href={`#/stock/${p.stockCode}`} onClick={(e) => e.stopPropagation()} className="hover:text-gold">{p.stockName}</a>
+          <span className="ml-1 text-[10px] text-dim">{p.stockCode}</span>
+        </span>
+        <span className="w-16 shrink-0 tabular-nums">{f2(p.close)}</span>
+        <span className={`w-14 shrink-0 tabular-nums ${p.changePct > 0 ? "text-up" : p.changePct < 0 ? "text-down" : "text-dim"}`}>{p.changePct > 0 ? "+" : ""}{p.changePct.toFixed(2)}%</span>
+        <span className={`shrink-0 rounded px-1.5 py-0.5 text-[11px] ${p.preferred ? "bg-gold/15 text-gold" : "bg-subtle text-dim"}`}>{p.preferred ?? "观察"}</span>
+        <span className="flex-1 truncate tabular-nums">{headline}{best?.stop != null && <span className="text-dim"> · 止损 {f2(best.stop)}</span>}</span>
+        <span className="shrink-0 text-dim">{open ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}</span>
+      </button>
+      {open && (
+        <div className="space-y-2 border-t border-border/60 px-3 py-2">
+          <div className="text-[11px] text-dim">
+            {p.setup} · MA5/10/20/60 {f2(p.ma5)}/{f2(p.ma10)}/{f2(p.ma20)}/{f2(p.ma60)} · ATR {p.atrPct.toFixed(1)}% · 涨停价 {f2(p.limitUpPrice)} · 建议单票 {p.positionPct}%
+          </div>
+          {p.watchReason && <div className="flex items-center gap-1 text-[11px] text-warn"><AlertTriangle className="h-3 w-3" />{p.watchReason}</div>}
+          <div className="text-[11px] leading-relaxed">{p.reasons.map((r, i) => <div key={i}>· {r}</div>)}</div>
+          <div className="grid gap-2 md:grid-cols-3">{p.plans.map((pl) => <PlanBox key={pl.mode} plan={pl} preferred={pl.mode === p.preferred} />)}</div>
+          <div className="text-[11px] leading-relaxed">
+            <div className="text-dim">卖出规则</div>
+            {p.exitRules.map((r, i) => <div key={i}>· {r}</div>)}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default function PicksView() {
+  const [preset, setPreset] = useState<"optimized" | "baseline">("optimized");
+  const [data, setData] = useState<TomorrowPicksResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+
+  const [reloadTick, setReloadTick] = useState(0);
+  // setState only inside async callbacks (react-hooks/set-state-in-effect); loading is raised by the triggers below.
+  useEffect(() => {
+    let alive = true;
+    fetch("/api/picks?preset=" + preset)
+      .then((r) => r.json())
+      .then((j) => { if (!alive) return; if (j.error) throw new Error(j.error); setData(j); setError(null); })
+      .catch((e) => { if (alive) setError(e.message); })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [preset, reloadTick]);
+  const load = () => { setLoading(true); setReloadTick((x) => x + 1); };
+  const choose = (x: "optimized" | "baseline") => { if (x !== preset) { setLoading(true); setPreset(x); } };
+
+  const header = (
+    <div className="flex flex-wrap items-baseline justify-between gap-2">
+      <h1 className="flex items-center gap-2 text-base font-semibold"><Crosshair className="h-4 w-4 text-gold" /> 明日选股</h1>
+      <div className="flex items-center gap-1 text-[11px]">
+        <span className="text-dim">参数预设</span>
+        {(["optimized", "baseline"] as const).map((x) => (
+          <button key={x} onClick={() => choose(x)} className={`rounded border px-2 py-0.5 ${preset === x ? "border-gold text-gold" : "border-border text-dim hover:bg-subtle"}`}>{x === "optimized" ? "优化版" : "基线版"}</button>
+        ))}
+      </div>
+    </div>
+  );
+
+  if (loading) return <div className="space-y-3">{header}<div className="flex items-center justify-center gap-2 py-20 text-dim"><RefreshCw className="h-4 w-4 animate-spin" /> 选股计算中（读取近 300 个交易日全市场日线，首次约需十几秒）…</div></div>;
+  if (error || !data) return <div className="space-y-3">{header}<div className="py-20 text-center text-dim">加载失败：{error}<button onClick={load} className="ml-2 rounded border border-border px-2 py-0.5 hover:bg-subtle">重试</button></div></div>;
+
+  const groups = data.summary.map((s) => ({ s, picks: data.picks.filter((p) => p.strategy === s.strategy) }));
+  return (
+    <div className="space-y-3">
+      {header}
+      <section className="rounded border border-border bg-card p-3">
+        <div className="flex flex-wrap items-center gap-2 text-[12px]">
+          <span className={`rounded px-2 py-0.5 text-[12px] font-medium ${regimeCls(data.market.regime)}`}>市场{data.market.regime}</span>
+          <span>{data.nextTradeDate}（基于 {data.asOf} 收盘）</span>
+          <span className="text-dim">5日平均宽度 {pct0(data.market.breadth5)} · 今日 {pct0(data.market.breadth)} · 情绪 {data.market.sentimentStage ?? "N/A"} · 涨停 {data.market.limitUpCount ?? "N/A"} · 炸板率 {pct0(data.market.brokenRate)}</span>
+          <span className="ml-auto font-medium">总仓上限 {data.market.maxTotalPositionPct}%</span>
+        </div>
+        <div className="mt-1.5 text-[12px] leading-relaxed">{data.market.advice.map((a, i) => <div key={i}>· {a}</div>)}</div>
+      </section>
+
+      {groups.map(({ s, picks }) => (
+        <section key={s.strategy} className="space-y-1.5">
+          <header className="flex flex-wrap items-baseline gap-2 text-[13px] font-medium">
+            {s.strategyName}<span className="text-[11px] font-normal text-dim">{s.note}</span>
+          </header>
+          {s.backtest && <div className="text-[11px] text-dim">{s.backtest}</div>}
+          {picks.length ? picks.map((p) => <PickCard key={p.strategy + p.stockCode} p={p} />) : <div className="rounded border border-dashed border-border px-3 py-2 text-[12px] text-dim">今日无候选</div>}
+        </section>
+      ))}
+
+      <section className="rounded border border-border bg-card p-3 text-[11px] leading-relaxed text-dim">
+        {data.notes.map((n, i) => <div key={i}>· {n}</div>)}
+      </section>
+    </div>
+  );
+}

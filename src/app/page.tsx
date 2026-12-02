@@ -14,6 +14,7 @@
 //   #/us                → 隔夜美股映射（美股题材→A股主线→受益标的）
 //   #/dragon            → 龙虎榜（第三阶段）
 //   #/stocks            → 个股浏览
+//   #/picks             → 明日选股（趋势战法候选 + 水下低吸/横盘低吸/突破追涨价位）
 // 主线追踪为首页内置模块（NewsTracker），资讯由后端进程内调度器每日自动更新入库
 // 自部署时可将 hash 路由平移为 Next.js 文件路由，组件与 API 层完全复用。
 
@@ -32,6 +33,7 @@ import StocksView from "@/components/lb/StocksView";
 import UsMarketView from "@/components/lb/UsMarketView";
 import StrategyView from "@/components/lb/StrategyView";
 import BriefingView from "@/components/lb/BriefingView";
+import PicksView from "@/components/lb/PicksView";
 
 export default function Home() {
   const [route, setRoute] = useState<Route>({ view: "today" });
@@ -59,6 +61,7 @@ export default function Home() {
         {route.view === "us" && <UsMarketView />}
         {route.view === "strategy" && <StrategyView />}
         {route.view === "briefing" && <BriefingView />}
+        {route.view === "picks" && <PicksView />}
         {route.view === "dragon" && <DragonView />}
         {route.view === "stocks" && <StocksView />}
       </main>

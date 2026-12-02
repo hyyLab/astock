@@ -8,7 +8,7 @@ import { Loader2, Search, Sun, Moon } from "lucide-react";
 export interface Route {
   // 历史日期不再独立成页：#/review/{date} 深链归一到 today 视图（带 date 初始值），
   // 首页内通过日期栏/日历切换日期，URL 保持 #/ 不变
-  view: "today" | "stock" | "ladder" | "concepts" | "limitup" | "volume" | "volumehold" | "anomaly" | "dragon" | "stocks" | "us" | "strategy" | "briefing";
+  view: "today" | "stock" | "ladder" | "concepts" | "limitup" | "volume" | "volumehold" | "anomaly" | "dragon" | "stocks" | "us" | "strategy" | "briefing" | "picks";
   date?: string;
   code?: string;
   concept?: string;
@@ -31,6 +31,7 @@ export function parseHash(hash: string): Route {
   if (path === "us") return { view: "us" };
   if (path === "strategy") return { view: "strategy" };
   if (path === "briefing") return { view: "briefing" };
+  if (path === "picks") return { view: "picks" };
   return { view: "today" };
 }
 
@@ -45,6 +46,7 @@ const NAV_ITEMS: { key: Route["view"]; label: string; hash: string }[] = [
   { key: "us", label: "美股映射", hash: "#/us" },
   { key: "strategy", label: "战法验证", hash: "#/strategy" },
   { key: "briefing", label: "作战简报", hash: "#/briefing" },
+  { key: "picks", label: "明日选股", hash: "#/picks" },
   { key: "stocks", label: "个股", hash: "#/stocks" },
 ];
 
