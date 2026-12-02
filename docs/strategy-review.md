@@ -60,6 +60,24 @@ bun run test:trend                               # 不读库的确定性冒烟�
 bunx tsc --noEmit                                # 本分支相关文件 0 错误；全仓剩 42 个存量错误（collect.ts 等，未动）
 ```
 
+### 多市况验收（必须做：最近 220 天基本是单边熊市）
+
+只在最近 220 天上调参，会往「早止损、熊市苟住」方向过拟合。新增 `--end` 可以把标准 220 天窗口放到 DailyBarAll 5 年数据里的任意位置。每份报告都多了「牛 / 震荡 / 熊」分组：按全市场个股 60 日收益的横截面中位数划分，≥+8% 为牛，≤-8% 为熊，其余为震荡。库里没有指数日线，所以用这个等权代理。
+
+```bash
+# 每个窗口需要此前约 420 个交易日的历史（上市年龄门槛），所以最早的 --end ≈ DailyBarAll 起点 + 420 个交易日。
+# 老窗口的 DailyStock 多半没有流通市值，加 --cap-fallback（按最近已知市值 × 价格比估算，报告中注明）。
+for END in 2023-08-31 2024-07-31 2025-06-30 2026-05-29; do
+  bun run backtest:trend all --end $END --cap-fallback
+  bun run backtest:trend all --end $END --cap-fallback --preset optimized
+done
+bun run backtest:windows        # → data/trend-backtest-windows.md：每窗口指标 + 按市况跨窗口合并
+```
+
+- 各 `--end` 间隔 ≥220 个交易日，避免窗口重叠、重复计数（上面的日期只是示例，请按实际行情挑选，尽量覆盖一段明显的上涨行情）
+- `--cap-fallback` 是估算：流通股本多年间会变（解禁、增发），市值分档存在误差。它只用于这些历史窗口，不用于最新窗口的基线对比
+- 验收看「按市况合并」表：optimized 不能只在熊市变好，牛市和震荡市也不能明显变差
+
 读 `compare-vs-baseline.md` 和 optimized 报告里的 ±20% 表时：
 
 - 任一参数 ±20% 出现 `INSUFFICIENT_DATA` 或 Calmar 断崖，就是过拟合信号，把对应开关退回 0；

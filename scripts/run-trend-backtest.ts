@@ -1,26 +1,43 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { resolveParams, runTrendBacktest, trendStrategyDefaults, trendStrategyPresets, type TrendPresetId, type TrendStrategyId, type TrendMetrics } from "../src/backtest/trendBacktest";
+import { assertBacktestCoverage, loadTrendData, resolveParams, runTrendBacktest, runTrendBacktestOnData, trendStrategyDefaults, trendStrategyPresets, type TrendDataSet, type TrendPresetId, type TrendStrategyId, type TrendMetrics } from "../src/backtest/trendBacktest";
 import { correlateSeries, type CorrelationRow, type DailyPoint } from "../src/backtest/strategyCorrelation";
 
-// Usage: bun scripts/run-trend-backtest.ts [all|<STRATEGY_ID>] [--preset baseline|optimized] [--no-correlation]
+// Usage: bun scripts/run-trend-backtest.ts [all|<STRATEGY_ID>] [--preset baseline|optimized] [--end YYYY-MM-DD] [--cap-fallback] [--no-correlation]
+//   --end           run the standard 220-day window ending on that date (multi-regime validation over DailyBarAll's 5 years)
+//   --cap-fallback  estimate missing float caps by price-scaling the nearest known cap (needed for old windows; flagged in notes)
 const ids: TrendStrategyId[] = ["A_BREAKOUT_60", "B_LIMITUP_MIDCAP", "C_PULLBACK_MA10", "D_SIZE_RPS_ROTATION"];
 const argv = process.argv.slice(2);
 const presetIdx = argv.indexOf("--preset");
 const preset = (presetIdx >= 0 ? argv[presetIdx + 1] : "baseline") as TrendPresetId;
 if (!(preset in trendStrategyPresets)) throw new Error("Unknown preset " + preset + "; expected " + Object.keys(trendStrategyPresets).join("|"));
-const arg = argv.filter((x, i) => !x.startsWith("--") && !(presetIdx >= 0 && i === presetIdx + 1))[0] ?? "all";
+const endIdx = argv.indexOf("--end");
+const endDate = endIdx >= 0 ? argv[endIdx + 1] : undefined;
+if (endDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) throw new Error("--end expects YYYY-MM-DD");
+const capFallback = argv.includes("--cap-fallback");
+const valueIdx = new Set([presetIdx, endIdx].filter(i => i >= 0).map(i => i + 1));
+const arg = argv.filter((x, i) => !x.startsWith("--") && !valueIdx.has(i))[0] ?? "all";
 const selected = arg === "all" ? ids : ids.filter(x => x === arg);
 if (!selected.length) throw new Error("Usage: bun scripts/run-trend-backtest.ts all|A_BREAKOUT_60|B_LIMITUP_MIDCAP|C_PULLBACK_MA10|D_SIZE_RPS_ROTATION [--preset baseline|optimized]");
 const withCorrelation = !argv.includes("--no-correlation");
 // Baseline keeps the historical output path; other presets get their own folder so both can be compared.
-const outDir = preset === "baseline" ? "data/trend-backtest" : "data/trend-backtest-" + preset;
+// --end windows get their own folder too, e.g. data/trend-backtest-optimized-end2024-06-28.
+const windowSuffix = (endDate ? "-end" + endDate : "") + (capFallback ? "-capest" : "");
+const baselineDir = "data/trend-backtest" + windowSuffix;
+const outDir = (preset === "baseline" ? "data/trend-backtest" : "data/trend-backtest-" + preset) + windowSuffix;
+// Load the window once for all strategies (was once per strategy).
+let dataSet: TrendDataSet | null = null;
+// Historical windows may predate DailyStock caps by years, so the back-fill horizon is widened (≈5 years).
+const getData = async () => (dataSet ??= await loadTrendData({ endDate, capFallback, capBackfillMaxBars: capFallback ? 1300 : undefined }));
 const curves = new Map<TrendStrategyId, DailyPoint[]>();
 await rm(outDir, { recursive: true, force: true });
 await mkdir(outDir, { recursive: true });
 const summary: Array<Record<string, unknown>> = [];
 for (const strategy of selected) {
   try {
-  const result = await runTrendBacktest(strategy, trendStrategyPresets[preset][strategy] ?? {});
+  const overrides = trendStrategyPresets[preset][strategy] ?? {};
+  // B throws STRATEGY_NOT_IMPLEMENTED before touching the DB; others share one loaded window + the same coverage gate.
+  const result = strategy === "B_LIMITUP_MIDCAP" ? await runTrendBacktest(strategy, overrides)
+    : await getData().then(data => { assertBacktestCoverage(data.coverage); return runTrendBacktestOnData(data, strategy, overrides); });
   curves.set(strategy, result.equityCurve.map(x => ({ tradeDate: x.tradeDate, ret: x.dailyReturn })));
   const jsonPath = outDir + "/" + strategy + ".json";
   await writeFile(jsonPath, JSON.stringify(result, null, 2) + "\n", "utf8");
@@ -36,6 +53,7 @@ for (const strategy of selected) {
     "- Data versions: " + (result.fieldVersions.join(", ") || "unknown"),
     "- Status: " + result.metrics.status,
     "- Preset: " + preset + " — params: " + JSON.stringify(resolveParams(strategy, trendStrategyPresets[preset][strategy] ?? {})),
+    "- Window: " + result.metrics.startDate + " → " + result.metrics.endDate + (endDate ? " (--end " + endDate + ")" : " (latest)") + (capFallback ? " · caps estimated where missing (--cap-fallback)" : ""),
     "",
     "## Core metrics",
     "",
@@ -48,6 +66,14 @@ for (const strategy of selected) {
     "| Stage | Trades | Win rate | Avg net return | Annualized | MDD | Status |",
     "|---|---:|---:|---:|---:|---:|---|",
     ...result.metrics.stageGroups.map(x => "| "+x.stage+" | "+x.trades+" | "+(x.winRatePct===null?"N/A":x.winRatePct.toFixed(2)+"%")+" | "+(x.averageReturnPct===null?"N/A":x.averageReturnPct.toFixed(2)+"%")+" | "+(x.annualizedReturnPct===null?"N/A":x.annualizedReturnPct.toFixed(2)+"%")+" | "+(x.maxDrawdownPct===null?"N/A":x.maxDrawdownPct.toFixed(2)+"%")+" | "+x.status+" |"),
+    "",
+    "## Market regimes (牛 / 震荡 / 熊)",
+    "",
+    result.regimeDefinition ?? "",
+    "",
+    "| Regime | Days | Return | Annualized | MDD | Trades | Win rate | Avg net return | Status |",
+    "|---|---:|---:|---:|---:|---:|---:|---:|---|",
+    ...(result.regimeGroups ?? []).map(x => "| "+x.regime+" | "+x.days+" | "+x.totalReturnPct.toFixed(2)+"% | "+(x.annualizedReturnPct===null?"N/A":x.annualizedReturnPct.toFixed(2)+"%")+" | "+(x.maxDrawdownPct===null?"N/A":x.maxDrawdownPct.toFixed(2)+"%")+" | "+x.trades+" | "+(x.winRatePct===null?"N/A":x.winRatePct.toFixed(2)+"%")+" | "+(x.averageReturnPct===null?"N/A":x.averageReturnPct.toFixed(2)+"%")+" | "+x.status+" |"),
     "",
     "## Market-cap groups",
     "",
@@ -85,7 +111,7 @@ for (const strategy of selected) {
     "",
   ].join("\n");
   await writeFile(outDir + "/" + strategy + ".md", md, "utf8");
-  summary.push({ strategy, status: result.metrics.status, metrics: result.metrics, jsonPath });
+  summary.push({ strategy, status: result.metrics.status, metrics: result.metrics, regimeGroups: result.regimeGroups, jsonPath });
   console.log(strategy + ": " + result.metrics.status + ", trades=" + result.metrics.tradeCount + ", report=" + jsonPath);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -134,7 +160,7 @@ type CmpRow = { strategy: string; metric: string; baseline: number | null; candi
 let comparison: CmpRow[] | null = null;
 if (preset !== "baseline") {
   try {
-    const base = JSON.parse(await readFile("data/trend-backtest/summary.json", "utf8")) as { strategies: Array<{ strategy: string; metrics?: TrendMetrics }> };
+    const base = JSON.parse(await readFile(baselineDir + "/summary.json", "utf8")) as { strategies: Array<{ strategy: string; metrics?: TrendMetrics }> };
     const keys: Array<[keyof TrendMetrics, boolean]> = [["annualizedReturnPct", true], ["maxDrawdownPct", true], ["calmar", true], ["sharpe", true], ["winRatePct", true], ["profitLossRatio", true], ["turnoverPct", false], ["tradeCount", false]];
     comparison = [];
     for (const row of summary) {
@@ -151,7 +177,7 @@ if (preset !== "baseline") {
       ...comparison.map(r => `| ${r.strategy} | ${r.metric} | ${r.baseline ?? "N/A"} | ${r.candidate ?? "N/A"} | ${r.change} | ${r.flag} |`), ""].join("\n"), "utf8");
     console.log("comparison → " + outDir + "/compare-vs-baseline.md");
   } catch {
-    console.warn("comparison skipped: run the baseline first (bun run backtest:trend all) so data/trend-backtest/summary.json exists");
+    console.warn("comparison skipped: run the baseline for the same window first so " + baselineDir + "/summary.json exists");
   }
 }
 
@@ -164,6 +190,7 @@ await writeFile(outDir + "/summary.json", JSON.stringify({
   strategies: summary,
   defaults: trendStrategyDefaults,
   preset,
+  window: { endDate: endDate ?? null, capFallback },
   params: Object.fromEntries(selected.map(s => [s, resolveParams(s, trendStrategyPresets[preset][s] ?? {})])),
   correlation,
   comparison,

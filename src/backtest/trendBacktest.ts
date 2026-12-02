@@ -50,6 +50,22 @@ export interface TrendBacktestResult {
   sensitivity:Array<{parameter:string;base:number;minus20:TrendMetrics;plus20:TrendMetrics}>;
   frictionSensitivity:Array<{feeRate:number;slippageRate:number;metrics:TrendMetrics}>;
   coverage:CoverageDay[]; notes:string[]; asOf:string; fieldVersions:string[];
+  /** Results split by market regime (牛/震荡/熊) of each day / each trade's signal day. */
+  regimeGroups?:RegimeGroup[];
+  regimeDefinition?:string;
+}
+export type MarketRegime="牛"|"震荡"|"熊";
+export interface RegimeGroup{regime:MarketRegime;days:number;totalReturnPct:number;annualizedReturnPct:number|null;maxDrawdownPct:number|null;trades:number;winRatePct:number|null;averageReturnPct:number|null;status:string}
+const REGIME_UP=.08,REGIME_DOWN=-.08;
+/**
+ * Market regime per day from the cross-sectional MEDIAN 60-day return of all stocks (equal-weight market proxy;
+ * the DB has no index daily bars). >= +8% 牛, <= -8% 熊, otherwise 震荡. Uses only data up to that day.
+ */
+export function marketRegimeByDate(data:TrendDataSet):Map<string,MarketRegime>{
+ const out=new Map<string,MarketRegime>();
+ for(const d of data.dates){const xs=(data.barsByDate.get(d)||[]).filter(x=>x.tradingAge>=61&&x.return60!==0).map(x=>x.return60);const med=xs.length?quantile(xs,.5):NaN;
+  out.set(d,!Number.isFinite(med)?"震荡":med>=REGIME_UP?"牛":med<=REGIME_DOWN?"熊":"震荡");}
+ return out;
 }
 type Position={
   code:string;name:string;signalDate:string;stage:string;entryDate:string;entryPrice:number;signalClose:number;
@@ -337,19 +353,33 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
  * capFallback (tomorrow picks only, never the backtest): when DailyStock has no cap for a bar, estimate it
  * from the stock's last known cap scaled by close price (float shares rarely move), within 60 bars.
  */
-export async function loadTrendData(opts:{capFallback?:boolean}={}):Promise<TrendDataSet>{
- // Read 420 market-calendar days to calculate the 120-day listing-age gate; OHLCV/features use only the latest 300 days.
- const markets=await db.dailyMarket.findMany({select:{tradeDate:true,limitUpCount:true,brokenCount:true},orderBy:{tradeDate:"desc"},take:420});
- const allCalendar=markets.map(x=>x.tradeDate).sort(),cal=allCalendar.slice(-300),fromDate=cal[0]??"9999-12-31";
+export interface LoadTrendOptions{
+ /** Estimate missing float caps by price-scaling the nearest known cap (forward <=60 bars, backward <=250 bars); flagged capEstimated. */
+ capFallback?:boolean;
+ /** Max bars a cap may be back-filled before the first known cap (default 250). Historical windows need more. */
+ capBackfillMaxBars?:number;
+ /** Run the standard 220+80-day window ending on this date (YYYY-MM-DD) instead of the latest data. Enables multi-regime validation. */
+ endDate?:string;
+}
+export async function loadTrendData(opts:LoadTrendOptions={}):Promise<TrendDataSet>{
+ // Read 420 calendar days to calculate the 120-day listing-age gate; OHLCV/features use only the last 300 days of the window.
+ // Default: latest DailyMarket calendar (unchanged). With endDate: DailyBarAll is the calendar source (it holds ~5 years,
+ // DailyMarket may not), and DailyMarket/Sentiment rows are optional per day.
+ const endDate=opts.endDate;
+ const markets=endDate
+  ?await db.dailyMarket.findMany({where:{tradeDate:{lte:endDate}},select:{tradeDate:true,limitUpCount:true,brokenCount:true},orderBy:{tradeDate:"desc"},take:420})
+  :await db.dailyMarket.findMany({select:{tradeDate:true,limitUpCount:true,brokenCount:true},orderBy:{tradeDate:"desc"},take:420});
+ const barCalendar=endDate?(await db.$queryRawUnsafe<Array<{d:string}>>('SELECT DISTINCT "tradeDate" AS d FROM "DailyBarAll" WHERE "tradeDate" <= $1 ORDER BY 1 DESC LIMIT 420',endDate)).map(x=>String(x.d).slice(0,10)):null;
+ const allCalendar=(barCalendar??markets.map(x=>x.tradeDate)).sort(),cal=allCalendar.slice(-300),fromDate=cal[0]??"9999-12-31",toDate=endDate??"9999-12-31";
  // DailyBarAll schema is OHLCV + amount only; floatMarketCap comes solely from DailyStock.
  const [bars,basics,dailyStocks,sentiments,limitUps,concepts]=await Promise.all([
   db.$queryRawUnsafe<Array<{tradeDate:string;stockCode:string;open:number;high:number;low:number;close:number;volume:number;amount:number}>>(
-   'SELECT "tradeDate","stockCode","open","high","low","close","volume","amount" FROM "DailyBarAll" WHERE "tradeDate" >= $1 ORDER BY "tradeDate","stockCode"',fromDate),
+   'SELECT "tradeDate","stockCode","open","high","low","close","volume","amount" FROM "DailyBarAll" WHERE "tradeDate" >= $1 AND "tradeDate" <= $2 ORDER BY "tradeDate","stockCode"',fromDate,toDate),
   db.stockBasic.findMany({select:{stockCode:true,stockName:true,listingDate:true,status:true}}),
-  db.dailyStock.findMany({where:{tradeDate:{gte:fromDate}},select:{tradeDate:true,stockCode:true,floatMarketCap:true,fieldVersion:true}}),
-  db.sentimentDaily.findMany({where:{tradeDate:{gte:fromDate}},select:{tradeDate:true,highestBoard:true,sentimentStage:true}}),
-  db.limitUp.findMany({where:{tradeDate:{gte:fromDate}},select:{tradeDate:true,stockCode:true,boardCount:true,themes:true}}),
-  db.dailyConcept.findMany({where:{kind:"theme",tradeDate:{gte:fromDate}},select:{tradeDate:true,conceptName:true,limitUpCount:true,members:true}}),
+  db.dailyStock.findMany({where:{tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,stockCode:true,floatMarketCap:true,fieldVersion:true}}),
+  db.sentimentDaily.findMany({where:{tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,highestBoard:true,sentimentStage:true}}),
+  db.limitUp.findMany({where:{tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,stockCode:true,boardCount:true,themes:true}}),
+  db.dailyConcept.findMany({where:{kind:"theme",tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,conceptName:true,limitUpCount:true,members:true}}),
  ]);
  const basic=new Map(basics.map(x=>[x.stockCode,x])),caps=new Map(dailyStocks.map(x=>[key(x.tradeDate,x.stockCode),x.floatMarketCap]));
  const stockThemes=new Map<string,string[]>();for(const x of limitUps){let ts:string[]=[];try{const parsed=x.themes?JSON.parse(x.themes):[];ts=Array.isArray(parsed)?parsed.filter((t):t is string=>typeof t==="string"):[];}catch{}if(ts.length)stockThemes.set(key(x.tradeDate,x.stockCode),ts);}
@@ -360,19 +390,31 @@ export async function loadTrendData(opts:{capFallback?:boolean}={}):Promise<Tren
   let cap=caps.get(key(d,x.stockCode))??null,capEstimated=false;
   if(opts.capFallback){const lc=lastCap.get(x.stockCode);if(cap!==null&&Number(cap)>0)lastCap.set(x.stockCode,{cap:Number(cap),close:Number(x.close),n:0});else if(lc&&lc.n<60&&lc.close>0){lc.n++;cap=lc.cap*Number(x.close)/lc.close;capEstimated=true;}}
   return{capEstimated,tradeDate:d,stockCode:x.stockCode,open:Number(x.open),high:Number(x.high),low:Number(x.low),close:Number(x.close),volume:Number(x.volume),amount:Number(x.amount),floatMarketCap:cap===null?null:Number(cap),stockName:name,listingDate:b?.listingDate??null,status:b?.status??"unknown",isSt:/ST|退市|摘牌/i.test(name),isSuspended:!Number.isFinite(Number(x.volume))||Number(x.volume)<=0,limitRate:limitRate(x.stockCode,name),tradingAge:n};});
+ if(opts.capFallback){
+  // Backward pass: bars before a stock's first known cap take the next known cap scaled by price (<=250 bars).
+  const nextCap=new Map<string,{cap:number;close:number;n:number}>();
+  for(let k=raw.length-1;k>=0;k--){const b=raw[k],nc=nextCap.get(b.stockCode);
+   if(b.floatMarketCap!==null&&b.floatMarketCap>0&&!b.capEstimated)nextCap.set(b.stockCode,{cap:b.floatMarketCap,close:b.close,n:0});
+   else if(b.floatMarketCap===null&&nc&&nc.n<(opts.capBackfillMaxBars??250)&&nc.close>0){nc.n++;b.floatMarketCap=nc.cap*b.close/nc.close;b.capEstimated=true;}}
+ }
  const active=basics.filter(x=>x.status==="active"&&!/ST|退市|摘牌/i.test(x.stockName)).length;
+ // Historical windows: today's active count overstates the universe years ago, so count stocks already listed on each day.
+ const listedSorted=basics.filter(x=>x.status==="active"&&!/ST|退市|摘牌/i.test(x.stockName)).map(x=>x.listingDate??"").sort();
+ const activeOn=(d:string)=>{if(!endDate)return active;let lo=0,hi=listedSorted.length;while(lo<hi){const m=(lo+hi)>>1;if(listedSorted[m]<=d)lo=m+1;else hi=m;}return lo;};
  const set=new Set(cal),valid=raw.filter(x=>set.has(x.tradeDate)&&x.status==="active"&&!x.isSt&&validBar(x));
  const barsAll=buildFeatures(valid),sent=new Map(sentiments.map(x=>[x.tradeDate,x]));
  const market=new Map<string,MarketDay>();for(const x of markets)if(set.has(x.tradeDate)){const s=sent.get(x.tradeDate);market.set(x.tradeDate,{tradeDate:x.tradeDate,limitUpCount:x.limitUpCount,brokenCount:x.brokenCount,highestBoard:s?.highestBoard??0,breadthAboveMa20:0,sentimentStage:s?.sentimentStage??null});}
+ // Days without a DailyMarket row (historical windows) still need a market record for the engine.
+ for(const d of cal)if(!market.has(d)){const s=sent.get(d);market.set(d,{tradeDate:d,limitUpCount:0,brokenCount:0,highestBoard:s?.highestBoard??0,breadthAboveMa20:0,sentimentStage:s?.sentimentStage??null});}
  for(const [d,rs] of barsAll){const m=market.get(d);if(m)m.breadthAboveMa20=rs.length?rs.filter(x=>x.close>x.ma20).length/rs.length:0;}
  const themes=new Map<string,Map<string,number>>();for(const x of limitUps){if(!set.has(x.tradeDate))continue;let ts:string[]=[];try{const parsed=x.themes?JSON.parse(x.themes):[];ts=Array.isArray(parsed)?parsed.filter((t):t is string=>typeof t==="string"):[];}catch{}const a=themes.get(x.tradeDate)||new Map<string,number>();for(const t of ts)a.set(t,(a.get(t)||0)+1);themes.set(x.tradeDate,a);}
  for(const x of concepts){if(!set.has(x.tradeDate))continue;const a=themes.get(x.tradeDate)||new Map<string,number>();if(!a.has(x.conceptName))a.set(x.conceptName,x.limitUpCount);themes.set(x.tradeDate,a);let members:Array<{code?:string;stockCode?:string}>=[];try{const parsed=x.members?JSON.parse(x.members):[];members=Array.isArray(parsed)?parsed.filter((m):m is {code?:string;stockCode?:string}=>!!m&&typeof m==="object"):[];}catch{}for(const member of members){const code=member.code||member.stockCode;if(!code)continue;const k=key(x.tradeDate,code),tags=stockThemes.get(k)||[];if(!tags.includes(x.conceptName))tags.push(x.conceptName);stockThemes.set(k,tags);}}
- const coverage:CoverageDay[]=cal.map(d=>{const rs=barsAll.get(d)||[],cap=rs.filter(x=>x.floatMarketCap!==null&&Number.isFinite(x.floatMarketCap)&&x.floatMarketCap>0).length,theme=rs.filter(x=>(stockThemes.get(key(d,x.stockCode))||[]).length>0).length,barCoverage=active?rs.length/active:0,capCoverage=active?cap/active:0;
-  return{tradeDate:d,activeStocks:active,barStocks:rs.length,capStocks:cap,themeStocks:theme,stageAvailable:!!sent.get(d)?.sentimentStage,barCoverage,capCoverage,dataGap:barCoverage<.9||capCoverage<.9};});
+ const coverage:CoverageDay[]=cal.map(d=>{const rs=barsAll.get(d)||[],cap=rs.filter(x=>x.floatMarketCap!==null&&Number.isFinite(x.floatMarketCap)&&x.floatMarketCap>0).length,theme=rs.filter(x=>(stockThemes.get(key(d,x.stockCode))||[]).length>0).length,act=activeOn(d),barCoverage=act?rs.length/act:0,capCoverage=act?cap/act:0;
+  return{tradeDate:d,activeStocks:act,barStocks:rs.length,capStocks:cap,themeStocks:theme,stageAvailable:!!sent.get(d)?.sentimentStage,barCoverage,capCoverage,dataGap:barCoverage<.9||capCoverage<.9};});
  const warmupDates=cal.slice(-300,-220),dates=cal.slice(-220),dateSet=new Set(dates);
  return{barsByDate:barsAll,dates,warmupDates,marketByDate:market,themeByDate:themes,stockThemes,coverage:coverage.filter(x=>dateSet.has(x.tradeDate)),asOf:dates[dates.length-1]||"",fieldVersions:[...new Set(dailyStocks.map(x=>(x as any).fieldVersion).filter(Boolean))]};
 }
-function assertBacktestCoverage(coverage:CoverageDay[]){
+export function assertBacktestCoverage(coverage:CoverageDay[]){
  const active=coverage.reduce((n,x)=>n+x.activeStocks,0),bars=coverage.reduce((n,x)=>n+x.barStocks,0),caps=coverage.reduce((n,x)=>n+x.capStocks,0);
  const barRate=active?bars/active:0,capRate=active?caps/active:0;
  if(barRate<.9||capRate<.9){
@@ -391,13 +433,19 @@ export async function runTrendBacktest(strategy:TrendStrategyId,overrides:Partia
 export function runTrendBacktestOnData(data:TrendDataSet,strategy:TrendStrategyId,overrides:Partial<Params>={},config:Partial<TrendConfig>={}):TrendBacktestResult{
  const capRate=data.coverage.reduce((n,x)=>n+x.capStocks,0)/Math.max(1,data.coverage.reduce((n,x)=>n+x.activeStocks,0));
  const cfg={...DEFAULT_CONFIG,...config},params=resolveParams(strategy,overrides);
- const base=runCore(data,strategy,params,cfg),toMetrics=(r:ReturnType<typeof runCore>)=>metrics(strategy,r.trades,r.curve,data.dates,r.validTradingDays,r.exposure,r.stageReturns,r.capReturns);
+ const base=runCore(data,strategy,params,cfg),regimes=marketRegimeByDate(data),toMetrics=(r:ReturnType<typeof runCore>)=>metrics(strategy,r.trades,r.curve,data.dates,r.validTradingDays,r.exposure,r.stageReturns,r.capReturns);
  const sensitivity:TrendBacktestResult["sensitivity"]=[];for(const [name,value]of Object.entries(params)){if(!Number.isFinite(value)||value===0||isSwitchParam(name))continue;
   const lo=runCore(data,strategy,{...params,[name]:value*.8},cfg),hi=runCore(data,strategy,{...params,[name]:value*1.2},cfg);
   sensitivity.push({parameter:name,base:value,minus20:toMetrics(lo),plus20:toMetrics(hi)});}
  const frictionSensitivity:TrendBacktestResult["frictionSensitivity"]=[];for(const feeRate of [.0015,.002,.003])for(const slippageRate of [0,.0005,.001]){
   const r=runCore(data,strategy,params,{...cfg,feeRate,slippageRate});frictionSensitivity.push({feeRate,slippageRate,metrics:toMetrics(r)});}
- return{strategy,metrics:toMetrics(base),trades:base.trades,equityCurve:base.curve,sensitivity,frictionSensitivity,coverage:data.coverage,asOf:data.asOf,fieldVersions:data.fieldVersions,notes:[
+ const regimeGroups:RegimeGroup[]=(["牛","震荡","熊"] as const).map(regime=>{
+  const rets=base.curve.filter(x=>regimes.get(x.tradeDate)===regime).map(x=>x.dailyReturn),days=rets.length,total=rets.reduce((v,r)=>v*(1+r),1)-1;
+  const tr=base.trades.filter(t=>regimes.get(t.signalDate)===regime),ok=days>=40&&tr.length>=10;
+  return{regime,days,totalReturnPct:total*100,annualizedReturnPct:days>=40&&total>-1?((1+total)**(252/days)-1)*100:null,maxDrawdownPct:days?ddOf(rets):null,
+   trades:tr.length,winRatePct:tr.length?tr.filter(t=>t.netReturn>0).length/tr.length*100:null,averageReturnPct:tr.length?avg(tr.map(t=>t.netReturn))*100:null,status:ok?"OK":"样本不足"};});
+ return{strategy,metrics:toMetrics(base),trades:base.trades,equityCurve:base.curve,sensitivity,frictionSensitivity,coverage:data.coverage,asOf:data.asOf,fieldVersions:data.fieldVersions,
+ regimeGroups,regimeDefinition:"市场阶段按全市场个股 60 日收益的横截面中位数划分（等权代理，库内无指数日线）：≥+8% 牛，≤-8% 熊，其余震荡。日收益按交易日归类，交易按信号日归类；天数<40 或交易<10 标记样本不足。",notes:[
   "最近220个交易日统计，之前80个交易日仅预热；交易日历取DailyMarket。",
   "策略按2026-11-29候选清单执行：A不叠加市场宽度/振幅门槛；C以MA20±2%为回踩区间、缩量阈值0.7，确认日收阳并站回MA10/MA20；D按方案§2.4分档。",
   "DailyBarAll仅读取OHLCV/amount；市值仅回退DailyStock.floatMarketCap，NULL不估算；IntradaySnap不参与成交价。",
