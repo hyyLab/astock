@@ -71,18 +71,20 @@ function classifyStage(temp: number, delta: number | null): { stage: string; adv
 }
 
 export async function getBriefing(date?: string): Promise<Briefing | null> {
-  const [sdAll, dmAll, bhAll, luAll] = await Promise.all([
-    prisma.sentimentDaily.findMany({ orderBy: { tradeDate: "asc" } }),
-    prisma.dailyMarket.findMany({ orderBy: { tradeDate: "asc" } }),
-    prisma.boardHistory.findMany({ orderBy: { tradeDate: "asc" } }),
-    prisma.limitUp.findMany({ orderBy: { tradeDate: "asc" } }),
-  ]);
+  // perf: BoardHistory / LimitUp / DailyMarket are only ever used for the target date below, so read just
+  // that date instead of the full tables. SentimentDaily keeps the full read (30-day history + prev day).
+  const sdAll = await prisma.sentimentDaily.findMany({ orderBy: { tradeDate: "asc" } });
 
   if (!sdAll.length) return null;
 
   const tradeDate = date ?? sdAll[sdAll.length - 1].tradeDate;
   const idx = sdAll.findIndex((d) => d.tradeDate === tradeDate);
   if (idx < 0) return null;
+  const [dmAll, bhAll, luAll] = await Promise.all([
+    prisma.dailyMarket.findMany({ where: { tradeDate }, orderBy: { tradeDate: "asc" } }),
+    prisma.boardHistory.findMany({ where: { tradeDate }, orderBy: { tradeDate: "asc" } }),
+    prisma.limitUp.findMany({ where: { tradeDate }, orderBy: { tradeDate: "asc" } }),
+  ]);
   const sd = sdAll[idx];
   const sdPrev = idx > 0 ? sdAll[idx - 1] : null;
   const dm = dmAll.find((d) => d.tradeDate === tradeDate) ?? null;

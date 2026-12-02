@@ -55,10 +55,15 @@ function ma(rows: DailyRow[], n: number, endIdx: number): number | null {
 }
 
 export async function getTomorrowCandidates(date?: string): Promise<TomorrowCandidate[]> {
-  const [dsAll, luAll, dcAll, bhAll] = await Promise.all([
-    prisma.dailyStock.findMany({ orderBy: [{ stockCode: "asc" }, { tradeDate: "asc" }] }),
-    prisma.limitUp.findMany({ orderBy: { tradeDate: "asc" } }),
-    prisma.dailyConcept.findMany({ orderBy: { tradeDate: "asc" } }),
+  // perf: read only the columns DailyRow needs (was SELECT * on ~1.1M DailyStock rows); history stats still
+  // need every date, so the row set is unchanged. LimitUp history only feeds the name table, so it reads two
+  // columns; full LimitUp/DailyConcept rows are needed only for the target date.
+  const [dsAll, luNames, bhAll] = await Promise.all([
+    prisma.dailyStock.findMany({
+      orderBy: [{ stockCode: "asc" }, { tradeDate: "asc" }],
+      select: { tradeDate: true, stockCode: true, open: true, high: true, low: true, close: true, prevClose: true, changePct: true, volumeRatio: true, turnoverRate: true, isLimitUp: true, isBroken: true },
+    }),
+    prisma.limitUp.findMany({ orderBy: { tradeDate: "asc" }, select: { stockCode: true, stockName: true } }),
     prisma.boardHistory.findMany({ orderBy: { tradeDate: "asc" } }),
   ]);
 
@@ -66,6 +71,27 @@ export async function getTomorrowCandidates(date?: string): Promise<TomorrowCand
   const tradeDate = date ?? dates[dates.length - 1];
   const idx = dates.indexOf(tradeDate);
   if (idx < 0) return [];
+  const [luAll, dcAll] = await Promise.all([
+    prisma.limitUp.findMany({ where: { tradeDate }, orderBy: { tradeDate: "asc" } }),
+    prisma.dailyConcept.findMany({ where: { tradeDate }, orderBy: { tradeDate: "asc" } }),
+  ]);
+  // perf: group once instead of filter/find over the full arrays inside per-date loops (was ~O(days × rows)).
+  // Grouping preserves the original array order, so sums accumulate in the same order as before.
+  const dsByDate = new Map<string, typeof dsAll>();
+  const dsByKey = new Map<string, (typeof dsAll)[number]>();
+  for (const r of dsAll) {
+    const a = dsByDate.get(r.tradeDate) ?? [];
+    a.push(r);
+    dsByDate.set(r.tradeDate, a);
+    const k = r.tradeDate + "|" + r.stockCode;
+    if (!dsByKey.has(k)) dsByKey.set(k, r); // first match, same as Array.find
+  }
+  const bhByDate = new Map<string, typeof bhAll>();
+  for (const r of bhAll) {
+    const a = bhByDate.get(r.tradeDate) ?? [];
+    a.push(r);
+    bhByDate.set(r.tradeDate, a);
+  }
   const prevDate = idx > 0 ? dates[idx - 1] : null;
 
   // 按股票组织日线
@@ -78,7 +104,7 @@ export async function getTomorrowCandidates(date?: string): Promise<TomorrowCand
 
   const luToday = luAll.filter((r) => r.tradeDate === tradeDate);
   const luByStock = new Map(luToday.map((r) => [r.stockCode, r]));
-  const bhToday = bhAll.filter((r) => r.tradeDate === tradeDate);
+  const bhToday = bhByDate.get(tradeDate) ?? [];
   const bhByStock = new Map(bhToday.map((r) => [r.stockCode, r]));
 
   // 主线题材：今日涨停家数最多的 theme（kind=theme 优先，其次 industry）
@@ -92,8 +118,8 @@ export async function getTomorrowCandidates(date?: string): Promise<TomorrowCand
   const promoMap = new Map<number, { total: number; promoted: number }>();
   const bhDates = [...new Set(bhAll.map((r) => r.tradeDate))].sort();
   for (let i = 0; i < bhDates.length - 1; i++) {
-    const today = bhAll.filter((r) => r.tradeDate === bhDates[i]);
-    const nextMap = new Map(bhAll.filter((r) => r.tradeDate === bhDates[i + 1]).map((r) => [r.stockCode, r]));
+    const today = bhByDate.get(bhDates[i]) ?? [];
+    const nextMap = new Map((bhByDate.get(bhDates[i + 1]) ?? []).map((r) => [r.stockCode, r]));
     today.forEach((r) => {
       if (r.boardCount < 1 || r.isBreak) return;
       const stat = promoMap.get(r.boardCount) ?? { total: 0, promoted: 0 };
@@ -111,14 +137,13 @@ export async function getTomorrowCandidates(date?: string): Promise<TomorrowCand
   for (let i = 0; i < dates.length - 1; i++) {
     const d = dates[i];
     const next = dates[i + 1];
-    const bhPrev = new Map(bhAll.filter((r) => r.tradeDate === d).map((r) => [r.stockCode, r]));
-    dsAll
-      .filter((r) => r.tradeDate === next)
+    const bhPrev = new Map((bhByDate.get(d) ?? []).map((r) => [r.stockCode, r]));
+    (dsByDate.get(next) ?? [])
       .forEach((r) => {
         const prev = bhPrev.get(r.stockCode);
         if (!prev || prev.boardCount < 2 || prev.isBreak) return;
         if (r.changePct > -3) return; // 首阴定义：跌 3% 以上
-        const nextRow = dsAll.find((x) => x.tradeDate === dates[dates.indexOf(next) + 1] && x.stockCode === r.stockCode);
+        const nextRow = dsByKey.get(dates[i + 2] + "|" + r.stockCode); // dates.indexOf(next) + 1 === i + 2
         if (!nextRow) return;
         syTotal++;
         sySum += nextRow.changePct;
@@ -135,10 +160,10 @@ export async function getTomorrowCandidates(date?: string): Promise<TomorrowCand
   for (let i = 0; i < dates.length - 1; i++) {
     const d = dates[i];
     const next = dates[i + 1];
-    dsAll
-      .filter((r) => r.tradeDate === d && r.isBroken)
+    (dsByDate.get(d) ?? [])
+      .filter((r) => r.isBroken)
       .forEach((r) => {
-        const nextRow = dsAll.find((x) => x.tradeDate === next && x.stockCode === r.stockCode);
+        const nextRow = dsByKey.get(next + "|" + r.stockCode);
         if (!nextRow) return;
         bzTotal++;
         bzSum += nextRow.changePct;
@@ -152,7 +177,7 @@ export async function getTomorrowCandidates(date?: string): Promise<TomorrowCand
 
   // 名字表：先建好，循环里直接用
   const nameMap = new Map<string, string>();
-  luAll.forEach((r) => nameMap.set(r.stockCode, r.stockName));
+  luNames.forEach((r) => nameMap.set(r.stockCode, r.stockName));
   bhAll.forEach((r) => nameMap.set(r.stockCode, r.stockName));
   const nameMapGet = (code: string) => nameMap.get(code) ?? code;
 
