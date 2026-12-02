@@ -55,10 +55,17 @@ export interface FakeRevision {
   updatedAt: number;
 }
 
+export interface FakeCollectLog {
+  id: number;
+  tradeDates: string;
+  status: string;
+}
+
 export interface FakeState {
   jobs: FakeJob[];
   snapshots: FakeSnapshot[];
   revisions: FakeRevision[];
+  collectLogs: FakeCollectLog[];
   /** tradeDate -> 行数 */
   dailyMarket: Record<string, number>;
   sentimentDaily: Record<string, number>;
@@ -82,7 +89,7 @@ export interface LogEntry {
 
 function emptyState(nowMs: number): FakeState {
   return {
-    jobs: [], snapshots: [], revisions: [],
+    jobs: [], snapshots: [], revisions: [], collectLogs: [],
     dailyMarket: {}, sentimentDaily: {}, dailyBarAll: {},
     nextJobId: 1, nextSnapshotId: 1, nowMs,
   };
@@ -105,6 +112,7 @@ export class FakeStrategyDb {
   get jobs(): readonly FakeJob[] { return this.state.jobs; }
   get snapshots(): readonly FakeSnapshot[] { return this.state.snapshots; }
   get revisions(): readonly FakeRevision[] { return this.state.revisions; }
+  get collectLogs(): readonly FakeCollectLog[] { return this.state.collectLogs; }
 
   /** 测试用：直接读状态（不产生 SQL 调用）。 */
   job(id: number): FakeJob | undefined { return this.state.jobs.find((j) => j.id === id); }
@@ -141,6 +149,25 @@ export class FakeStrategyDb {
     if (i >= 0) this.state.revisions[i] = r;
     else this.state.revisions.push(r);
     return r;
+  }
+
+  seedCollectLog(id: number, tradeDates: string, status = "success"): FakeCollectLog {
+    const c: FakeCollectLog = { id, tradeDates, status };
+    const i = this.state.collectLogs.findIndex((x) => x.id === id);
+    if (i >= 0) this.state.collectLogs[i] = c;
+    else this.state.collectLogs.push(c);
+    return c;
+  }
+
+  seedSnapshot(partial: Partial<FakeSnapshot> = {}): FakeSnapshot {
+    const s: FakeSnapshot = {
+      id: this.state.nextSnapshotId++, tradeDate: "2026-12-03",
+      strategyVersion: "s1", dataRevision: 1, schemaVersion: 1, status: "READY",
+      payload: "{}", rowCountFingerprint: "x", buildMs: 1, payloadBytes: 2,
+      builtAt: this.state.nowMs, ...partial,
+    };
+    this.state.snapshots.push(s);
+    return s;
   }
 
   setMarket(tradeDate: string, opts: { dailyMarket?: number; sentiment?: number; bars?: number }): void {
@@ -231,6 +258,43 @@ export class FakeStrategyDb {
         const counts: Record<string, number> = {};
         for (const j of s.jobs) counts[j.status] = (counts[j.status] ?? 0) + 1;
         return Object.entries(counts).map(([status, n]) => ({ status, n }));
+      }
+
+      // ---- C2b：采集钩子 / 对账 / 标脏 ----
+      case SQL.COLLECT_LOG_BATCH_CHECK: {
+        // 只认本批次 id，绝不模拟全局 MAX(id)。
+        return s.collectLogs.filter((c) => c.id === Number(p[0]))
+          .map((c) => ({ id: c.id, tradeDates: c.tradeDates, status: c.status }));
+      }
+      case SQL.RECONCILE_DIRTY_SCAN: {
+        const limit = Number(p[0]);
+        return s.revisions
+          .filter((r) => r.dirty)
+          .sort((a, b) => b.tradeDate.localeCompare(a.tradeDate))
+          .slice(0, limit)
+          .map((r) => ({ tradeDate: r.tradeDate, revision: r.revision, dirtyReason: r.dirtyReason }));
+      }
+      case SQL.RECONCILE_GAP_SCAN: {
+        // 最近 N 交易日 + 「有 DailyMarket 行但无当前版本 READY」，不用全局 MAX(CollectLog.id)。
+        const limit = Number(p[0]), sv = String(p[1]), schema = Number(p[2]);
+        const recent = Object.keys(s.dailyMarket)
+          .sort((a, b) => b.localeCompare(a))
+          .slice(0, limit);
+        return recent.map((tradeDate) => {
+          const rev = s.revisions.find((r) => r.tradeDate === tradeDate)?.revision ?? 0;
+          return { tradeDate, revision: rev };
+        }).filter((d) => !s.snapshots.some((x) =>
+          x.tradeDate === d.tradeDate && x.strategyVersion === sv &&
+          x.schemaVersion === schema && x.dataRevision === d.revision && x.status === "READY",
+        ));
+      }
+      case SQL.FORWARD_TRADING_DATES: {
+        const after = String(p[0]), limit = Number(p[1]);
+        return Object.keys(s.dailyMarket)
+          .filter((d) => d > after)
+          .sort((a, b) => a.localeCompare(b))
+          .slice(0, limit)
+          .map((tradeDate) => ({ tradeDate }));
       }
       case SQL.READ_CURRENT: {
         const [td, sv, rev, schema] = [String(p[0]), String(p[1]), Number(p[2]), Number(p[3])];
@@ -392,11 +456,51 @@ export class FakeStrategyDb {
         if (sql === SQL.FORCE_RESET_FAILED_JOB) j.attempts = 0;
         return 1;
       }
-      case SQL.MARK_DIRTY_BATCH:
-      case SQL.RECONCILE_CLEAR_DIRTY:
-      case SQL.COLLECT_BUMP_REVISION:
-        // C2b/C2c 用；C2a 的 Worker 不会调用。测试若需要可在此扩展。
-        throw new Error(`fake-db: C2b/C2c SQL not needed by C2a worker: ${sql.slice(0, 60)}`);
+      case SQL.COLLECT_BUMP_REVISION: {
+        // 只对 latestDate 调用；WHERE lastCollectLogId < 本批次 id 保证同批次重复提交不重复 bump。
+        const td = String(p[0]), logId = Number(p[1]);
+        const r = s.revisions.find((x) => x.tradeDate === td);
+        if (!r) {
+          s.revisions.push({
+            tradeDate: td, revision: 1, lastCollectLogId: logId,
+            dirty: false, dirtyReason: null, updatedAt: s.nowMs,
+          });
+          return 1;
+        }
+        if (r.lastCollectLogId >= logId) return 0;
+        r.revision += 1;
+        r.lastCollectLogId = logId;
+        r.dirty = false; r.dirtyReason = null; r.updatedAt = s.nowMs;
+        return 1;
+      }
+      case SQL.RECONCILE_CLEAR_DIRTY: {
+        const dates = (p[0] as readonly string[]).map(String);
+        let n = 0;
+        for (const r of s.revisions) {
+          if (r.dirty && dates.includes(r.tradeDate)) {
+            r.dirty = false; r.dirtyReason = null; r.updatedAt = s.nowMs; n++;
+          }
+        }
+        return n;
+      }
+      case SQL.MARK_DIRTY_BATCH: {
+        // 一条 unnest 批量：新行 revision=0，已有行 revision+1，全部标脏（严格按 C1 SQL 语义）。
+        const dates = (p[0] as readonly string[]).map(String);
+        const reason = String(p[1]);
+        for (const d of dates) {
+          const r = s.revisions.find((x) => x.tradeDate === d);
+          if (!r) {
+            s.revisions.push({
+              tradeDate: d, revision: 0, lastCollectLogId: 0,
+              dirty: false, dirtyReason: null, updatedAt: s.nowMs,
+            });
+          } else {
+            r.revision += 1;
+            r.dirty = true; r.dirtyReason = reason; r.updatedAt = s.nowMs;
+          }
+        }
+        return dates.length;
+      }
       default:
         throw new Error(`fake-db: unhandled execute SQL: ${sql.slice(0, 90)}`);
     }

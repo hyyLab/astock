@@ -24,6 +24,11 @@ import { refreshNewsNow } from "@/lib/services/news";
 import { runCollection } from "@/lib/collector/collect";
 import { runIntradayPoll, pruneIntraday } from "@/lib/collector/intradayPoll";
 import { bjHHMM, bjNow as calcBjNow, sessionInfo, shouldPollAt } from "@/lib/calc/intradayMoves";
+import {
+  submitCollectHookFromSummary, reconcileStrategyJobs,
+} from "@/lib/services/strategyDataRevision";
+import { RECONCILE } from "@/lib/services/strategyContract";
+import { reconcileSlotKey, type ReconcileSlot } from "@/lib/time/bj";
 
 interface JobState {
   lastRunAt: string | null; // 最近一次运行时间（ISO）
@@ -33,9 +38,13 @@ interface JobState {
   runs: number;
 }
 
+interface SchedulerJobsState {
+  news: JobState; collect: JobState; intraday: JobState; strategy: JobState;
+}
+
 interface SchedulerGlobal {
   __lbSchedulerStarted?: boolean;
-  __lbSchedulerState?: { news: JobState; collect: JobState; intraday: JobState };
+  __lbSchedulerState?: SchedulerJobsState;
   __lbSchedulerLastMinuteKey?: string;
   __lbSchedulerTimer?: ReturnType<typeof setInterval>;
   __lbSchedulerGapCheckDate?: string; // 最近一次缺口补跑的北京日期（每日一次防抖，长假不空转）
@@ -61,9 +70,13 @@ function emptyState(): JobState {
   return { lastRunAt: null, lastOk: null, lastError: null, lastDurationMs: null, runs: 0 };
 }
 
-function state(): { news: JobState; collect: JobState; intraday: JobState } {
+function state(): SchedulerJobsState {
   if (!g.__lbSchedulerState)
-    g.__lbSchedulerState = { news: emptyState(), collect: emptyState(), intraday: emptyState() };
+    g.__lbSchedulerState = {
+      news: emptyState(), collect: emptyState(), intraday: emptyState(), strategy: emptyState(),
+    };
+  // 兼容旧进程/HMR 里已存在的三键状态对象（不破坏 /api/admin/scheduler 的既有字段）。
+  g.__lbSchedulerState.strategy ??= emptyState();
   return g.__lbSchedulerState;
 }
 
@@ -103,6 +116,9 @@ async function runCollectJob(reason: string): Promise<void> {
       }
     }
     clearDataCaches();
+    // C2b：采集事务已提交（CollectLog 此刻才可见），同步提交一条轻量 PENDING 任务。
+    // 钩子内部只做几条小 SQL 且自行 catch 失败（靠 17/21 点对账补偿），不重新引入挂起。
+    await submitCollectHookFromSummary(s, "scheduler");
     // 盘中采样表只留最近 3 个交易日（事件留 30 天），随每日采集滚动清理
     await pruneIntraday(3);
     st.lastOk = true;
@@ -188,6 +204,30 @@ async function runIntradayJob(): Promise<void> {
   }
 }
 
+/**
+ * C2b 策略预计算对账（最终裁决条款 13）。
+ * 按「小时窗口」触发而非精确分钟：17:00–17:59 / 21:00–21:59 内每个 tick 都尝试，
+ * 由 <date>:reconcile-17 / <date>:reconcile-21 的 slotKey 在模块内做幂等去重，
+ * 因此进程在窗口内任意时刻启动/被回收都能补上，也不会一天跑两次。
+ */
+async function runReconcileJob(slot: ReconcileSlot, bjDate: string): Promise<void> {
+  const st = state().strategy;
+  const t0 = Date.now();
+  st.lastRunAt = new Date().toISOString();
+  try {
+    await reconcileStrategyJobs({ slot, slotKey: reconcileSlotKey(bjDate, slot) });
+    st.lastOk = true;
+    st.lastError = null;
+  } catch (e) {
+    st.lastOk = false;
+    st.lastError = (e as Error).message;
+    console.error(`[scheduler] 策略对账失败（${slot}）:`, (e as Error).message);
+  } finally {
+    st.lastDurationMs = Date.now() - t0;
+    st.runs += 1;
+  }
+}
+
 /** 每分钟心跳：判断是否到达任务触发点 */
 function tick(): void {
   const bj = bjNow();
@@ -216,6 +256,11 @@ function tick(): void {
   if (t === 9 * 60 + 5) {
     void gapCheck("盘前巡检");
   }
+
+  // ⑤ 策略预计算对账：17 / 21 点「小时窗口」内每 tick 尝试（slotKey 幂等，不依赖精确分钟）
+  const hour = bj.getUTCHours();
+  if (hour >= 17 && hour < 18) void runReconcileJob(RECONCILE.SLOTS[0], bjDateStr(bj));
+  if (hour >= 21 && hour < 22) void runReconcileJob(RECONCILE.SLOTS[1], bjDateStr(bj));
 }
 
 /** 启动自检：补齐因进程回收错过的任务 */
@@ -249,7 +294,7 @@ export function startScheduler(): void {
   g.__lbSchedulerTimer.unref?.(); // 不阻止进程正常退出
 
   console.log(
-    "[scheduler] 已启动：盘中采样每2分钟（交易时段）· 快讯每10分钟（07:00–23:59 北京时间）· 全量采集工作日 15:35/17:35 · 收盘缺口自愈（启动+每日09:05）· 启动自检 20s 后执行"
+    "[scheduler] 已启动：盘中采样每2分钟（交易时段）· 快讯每10分钟（07:00–23:59 北京时间）· 全量采集工作日 15:35/17:35 · 策略预计算对账 17/21 点小时窗口（时间槽幂等）· 收盘缺口自愈（启动+每日09:05）· 启动自检 20s 后执行"
   );
   setTimeout(() => void startupCheck(), 20_000).unref?.();
 }
@@ -266,6 +311,7 @@ export function getSchedulerStatus() {
       collect: "工作日 15:35 / 17:35（北京时间）",
       intraday: "交易时段每 2 分钟采样（09:20–11:36 ∪ 12:55–15:06）",
       gapCheck: "收盘数据缺口自愈：启动自检 + 每日 09:05 盘前巡检（每日最多补跑一次）",
+      strategy: "策略预计算对账：每日 17:00 / 21:00 小时窗口（<date>:reconcile-17 / <date>:reconcile-21 幂等）",
     },
     jobs: state(),
   };

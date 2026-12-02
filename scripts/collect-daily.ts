@@ -6,6 +6,7 @@
 
 import { runCollection } from "../src/lib/collector/collect";
 import { db, ensureSqlitePragmas, isSqliteDatasource, recreatePrismaClient } from "../src/lib/db";
+import { submitCollectHookFromSummary } from "../src/lib/services/strategyDataRevision";
 
 const args = process.argv.slice(2);
 const daysIdx = args.indexOf("--days");
@@ -57,6 +58,9 @@ try {
 个股新闻证据：覆盖 ${s.evidenceStocks} 只 · 抓取 ${s.stockNewsFetched} 条 / 新增入库 ${s.stockNewsCount} 条 · 新增归属 ${s.themeMerged} 处
 覆盖交易日：${s.tradeDates.join(", ")}
 `);
+  // C2b：采集事务提交后同步补一条轻量预计算任务；钩子内部自行兜底失败，
+  // 不影响采集结果，也不改变本脚本的 exitCode（靠 17/21 点对账补偿）。
+  await submitCollectHookFromSummary(s, "collect-daily");
 } catch (e) {
   console.error("\n[采集失败]", (e as Error).message, "\n", (e as Error).stack);
   exitCode = 1;
