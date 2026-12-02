@@ -11,6 +11,7 @@
 //   并在返回值 quoteSource 中标注（前端口径说明展示）
 // ============================================================
 
+import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { cachedTtl } from "@/lib/cache";
 import { fetchAllStockSnapshot } from "@/lib/market/tx";
@@ -146,11 +147,13 @@ async function computeVolumeHold(): Promise<VolumeHoldData> {
     priceByCode.clear();
   }
   if (quoteSource === "daily") {
-    const daily = await db.dailyStock.findMany({
-      where: { stockCode: { in: codes } },
-      orderBy: [{ stockCode: "asc" }, { tradeDate: "asc" }],
-      select: { stockCode: true, tradeDate: true, close: true, changePct: true, volumeRatio: true, turnoverRate: true },
-    });
+    // perf: only each stock's latest row is used (last assignment wins below), so fetch exactly that row
+    // with DISTINCT ON instead of every historical row for these codes.
+    const daily = await db.$queryRaw<Array<{ stockCode: string; tradeDate: string; close: number; changePct: number; volumeRatio: number | null; turnoverRate: number | null }>>(Prisma.sql`
+      SELECT DISTINCT ON ("stockCode") "stockCode", "tradeDate", close, "changePct", "volumeRatio", "turnoverRate"
+      FROM "DailyStock" WHERE "stockCode" IN (${Prisma.join(codes)})
+      ORDER BY "stockCode", "tradeDate" DESC
+    `);
     for (const r of daily) {
       // 升序遍历，最后一次赋值即该股最新交易日
       priceByCode.set(r.stockCode, {
