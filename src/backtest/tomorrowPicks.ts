@@ -460,7 +460,7 @@ function buildLimitUpEventCandidates(
         ? ((nextByCode.get(bar.stockCode)?.open ?? NaN) / bar.close - 1)
         : NaN;
       const gap = Number.isFinite(executionGapPct) ? executionGapPct : null;
-      let executionTier = recencyDays === 0 ? "待T+1开盘确认；当前无次日缺口数据" : "缺少T+1开盘价";
+      let executionTier = recencyDays === 0 ? "待T+1开盘确认；≤-5%高风险观察，-5%至-2%先观察，≥+2%按延续而非低吸处理" : "缺少T+1开盘价";
       if (gap !== null) {
         executionTier = gap <= -0.05 ? "大幅低开≤-5%：高风险观察，不列普通低吸"
           : gap < -0.02 ? "低开-5%至-2%：观察，等待企稳"
@@ -645,6 +645,9 @@ export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStr
   const eventCandidates = buildLimitUpEventCandidates(data, limitRows, temperatureRows, industries);
   const result = buildTomorrowPicks(data, { ...opts, preset, backtest, eventCandidates, calendar: cal.map((x) => String(x.d).slice(0, 10)), industries });
   // 事件候选继续遵守现有同题材/行业最多 2 只的限制；趋势 A/C/D 已占用的名额优先保留。
+  const trendCodes = new Set(result.picks.map((pick) => pick.stockCode));
+  // 已由趋势 A/C/D 入选的股票不重复生成事件卡片；保留原趋势卡片和趋势排名。
+  result.eventCandidates = result.eventCandidates.filter((candidate) => !trendCodes.has(candidate.stockCode));
   const themeMembers = new Map<string, string[]>();
   for (const pick of result.picks) {
     if (pick.watchOnly || !pick.preferred) continue;
