@@ -26,7 +26,7 @@ const median = (xs: number[]) => { const a = [...xs].sort((x, y) => x - y), n = 
 
 const results: Array<{ endpoint: string; status: number; coldMs: number; warmMedianMs: number; warmMaxMs: number; kb: number; runs: unknown[] }> = [];
 for (const ep of endpoints) {
-  const runs = [];
+  const runs: Array<Awaited<ReturnType<typeof hit>>> = [];
   for (let i = 0; i <= warm; i++) runs.push(await hit(ep)); // run 0 = cold
   if (ep === "/api/picks" && runs[0].status === 404) continue; // route exists only on feat/strategy-optimization
   const w = runs.slice(1).map((r) => r.ms);
