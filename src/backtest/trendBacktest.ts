@@ -6,6 +6,8 @@ export interface TrendBar {
   tradeDate:string; stockCode:string; open:number; high:number; low:number; close:number; volume:number;
   amount:number|null; floatMarketCap:number|null; stockName:string; listingDate:string|null;
   status:string; isSt:boolean; isSuspended:boolean; limitRate:number; tradingAge:number;
+  /** true when floatMarketCap was estimated (loadTrendData capFallback); never set in backtests. */
+  capEstimated?:boolean;
 }
 export interface TrendFeature extends TrendBar {
   ma10:number; ma20:number; ma60:number; ma20Slope10:number; ma60Slope10:number;
@@ -281,7 +283,7 @@ function metrics(strategy:TrendStrategyId,trades:TrendTrade[],curve:Array<{trade
  exitReasonGroups:[...reasons].map(([reason,a])=>({reason,trades:a.length,winRatePct:a.filter(t=>t.netReturn>0).length/a.length*100,averageReturnPct:avg(a.map(t=>t.netReturn))*100}))};
 }
 function groupMetric(group:string,a:TrendTrade[],daily:number[],days:number,validDays:number):GroupMetric{const ok=a.length>=20&&validDays>=60,dd=ok?ddOf(daily):null,total=daily.reduce((v,r)=>v*(1+r),1)-1,ann=ok&&total>-1?((1+total)**(252/days)-1)*100:null;return{group,trades:a.length,winRatePct:a.length?a.filter(t=>t.netReturn>0).length/a.length*100:null,averageReturnPct:a.length?avg(a.map(t=>t.netReturn))*100:null,maxDrawdownPct:dd,calmar:dd!==null&&dd<0&&ann!==null?ann/Math.abs(dd):null,status:ok?"OK":"样本不足"};}
-function weekKey(date:string){const d=new Date(date+"T00:00:00Z");d.setUTCDate(d.getUTCDate()+4-(d.getUTCDay()||7));const y=new Date(Date.UTC(d.getUTCFullYear(),0,1));return String(d.getUTCFullYear())+"-"+String(Math.ceil((((d.getTime()-y.getTime())/86400000)+1)/7));}
+export function weekKey(date:string){const d=new Date(date+"T00:00:00Z");d.setUTCDate(d.getUTCDate()+4-(d.getUTCDay()||7));const y=new Date(Date.UTC(d.getUTCFullYear(),0,1));return String(d.getUTCFullYear())+"-"+String(Math.ceil((((d.getTime()-y.getTime())/86400000)+1)/7));}
 function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendConfig){
  const definition=trendStrategyDefinitions[strategy];
  const positions=new Map<string,Position>(),trades:TrendTrade[]=[],curve:Array<{tradeDate:string;equity:number;dailyReturn:number;validTradingDay:boolean}>=[];
@@ -331,7 +333,11 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
  }
  return{trades,curve,validTradingDays,exposure:data.dates.length?exposure/data.dates.length:0,stageReturns,capReturns};
 }
-export async function loadTrendData():Promise<TrendDataSet>{
+/**
+ * capFallback (tomorrow picks only, never the backtest): when DailyStock has no cap for a bar, estimate it
+ * from the stock's last known cap scaled by close price (float shares rarely move), within 60 bars.
+ */
+export async function loadTrendData(opts:{capFallback?:boolean}={}):Promise<TrendDataSet>{
  // Read 420 market-calendar days to calculate the 120-day listing-age gate; OHLCV/features use only the latest 300 days.
  const markets=await db.dailyMarket.findMany({select:{tradeDate:true,limitUpCount:true,brokenCount:true},orderBy:{tradeDate:"desc"},take:420});
  const allCalendar=markets.map(x=>x.tradeDate).sort(),cal=allCalendar.slice(-300),fromDate=cal[0]??"9999-12-31";
@@ -349,8 +355,11 @@ export async function loadTrendData():Promise<TrendDataSet>{
  const stockThemes=new Map<string,string[]>();for(const x of limitUps){let ts:string[]=[];try{const parsed=x.themes?JSON.parse(x.themes):[];ts=Array.isArray(parsed)?parsed.filter((t):t is string=>typeof t==="string"):[];}catch{}if(ts.length)stockThemes.set(key(x.tradeDate,x.stockCode),ts);}
  const calendarIndex=new Map(allCalendar.map((d,i)=>[d,i]));
  const listingIndex=new Map(basics.map(b=>[b.stockCode,b.listingDate?allCalendar.findIndex(d=>d>=b.listingDate!):-1]));
+ const lastCap=new Map<string,{cap:number;close:number;n:number}>();
  const age=new Map<string,number>(),raw:TrendBar[]=bars.map(x=>{const d=String(x.tradeDate).slice(0,10),b=basic.get(x.stockCode),fallback=(age.get(x.stockCode)||0)+1;age.set(x.stockCode,fallback);const start=listingIndex.get(x.stockCode)??-1,n=start>=0?(calendarIndex.get(d)??-1)-start+1:fallback;const name=b?.stockName||x.stockCode;
-  const cap=caps.get(key(d,x.stockCode))??null;return{tradeDate:d,stockCode:x.stockCode,open:Number(x.open),high:Number(x.high),low:Number(x.low),close:Number(x.close),volume:Number(x.volume),amount:Number(x.amount),floatMarketCap:cap===null?null:Number(cap),stockName:name,listingDate:b?.listingDate??null,status:b?.status??"unknown",isSt:/ST|退市|摘牌/i.test(name),isSuspended:!Number.isFinite(Number(x.volume))||Number(x.volume)<=0,limitRate:limitRate(x.stockCode,name),tradingAge:n};});
+  let cap=caps.get(key(d,x.stockCode))??null,capEstimated=false;
+  if(opts.capFallback){const lc=lastCap.get(x.stockCode);if(cap!==null&&Number(cap)>0)lastCap.set(x.stockCode,{cap:Number(cap),close:Number(x.close),n:0});else if(lc&&lc.n<60&&lc.close>0){lc.n++;cap=lc.cap*Number(x.close)/lc.close;capEstimated=true;}}
+  return{capEstimated,tradeDate:d,stockCode:x.stockCode,open:Number(x.open),high:Number(x.high),low:Number(x.low),close:Number(x.close),volume:Number(x.volume),amount:Number(x.amount),floatMarketCap:cap===null?null:Number(cap),stockName:name,listingDate:b?.listingDate??null,status:b?.status??"unknown",isSt:/ST|退市|摘牌/i.test(name),isSuspended:!Number.isFinite(Number(x.volume))||Number(x.volume)<=0,limitRate:limitRate(x.stockCode,name),tradingAge:n};});
  const active=basics.filter(x=>x.status==="active"&&!/ST|退市|摘牌/i.test(x.stockName)).length;
  const set=new Set(cal),valid=raw.filter(x=>set.has(x.tradeDate)&&x.status==="active"&&!x.isSt&&validBar(x));
  const barsAll=buildFeatures(valid),sent=new Map(sentiments.map(x=>[x.tradeDate,x]));
