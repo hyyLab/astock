@@ -14,16 +14,19 @@ const inFlight = new Map<string, Promise<unknown>>();
 
 export async function GET(req: Request) {
   try {
-    const presetParam = new URL(req.url).searchParams.get("preset");
+    const params = new URL(req.url).searchParams, presetParam = params.get("preset");
+    // ?next=YYYY-MM-DD：手工指定下一交易日（春节/清明/端午/中秋前后，日历无法推断）
+    const next = params.get("next") ?? undefined;
+    if (next !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(next)) return NextResponse.json({ error: "next must be YYYY-MM-DD" }, { status: 400 });
     const preset: TrendPresetId = presetParam === "baseline" ? "baseline" : "optimized";
     const [latest, version] = await Promise.all([
       prisma.$queryRawUnsafe<Array<{ d: string | null }>>('SELECT MAX("tradeDate") AS d FROM "DailyBarAll"'),
       collectVersion(),
     ]);
-    const key = `picks:v1:${preset}:${latest[0]?.d ?? ""}:${version}`;
+    const key = `picks:v2:${preset}:${latest[0]?.d ?? ""}:${version}:${next ?? ""}`;
     let pending = inFlight.get(key);
     if (!pending) {
-      pending = cachedTtl(key, PICKS_TTL_MS, () => getTomorrowPicks({ preset, maxPerStrategy: 5 }));
+      pending = cachedTtl(key, PICKS_TTL_MS, () => getTomorrowPicks({ preset, maxPerStrategy: 5, nextTradeDate: next }));
       inFlight.set(key, pending);
       void pending.finally(() => { if (inFlight.get(key) === pending) inFlight.delete(key); }).catch(() => undefined);
     }

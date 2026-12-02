@@ -16,6 +16,7 @@
 // ============================================================
 
 import { readFile } from "node:fs/promises";
+import { db } from "@/lib/db";
 import {
   breadthAvg, buildHistUntil, histOf, loadTrendData, resolveParams, trendStrategyDefinitions, weekKey,
   type StrategySignalContext, type TrendDataSet, type TrendFeature, type TrendPresetId, type TrendStrategyId,
@@ -40,7 +41,10 @@ export interface BuyPlan {
   /** 从区间中值 / 触发价到止损的风险幅度，百分数 */
   riskPct: number | null;
   /** 买入需同时满足的条件 */
+  /** 价位 / 开盘 / 时间等客观条件（看行情软件即可判断） */
   when: string[];
+  /** 必须人工盯盘确认的条件（分时形态、盘中量能等）——系统不检查，不是自动信号 */
+  manualChecks: string[];
   /** 出现任一情况就放弃 */
   skipIf: string[];
 }
@@ -59,6 +63,9 @@ export interface TomorrowPick {
   volumeRatio: number;
   floatMarketCapYi: number | null;
   capEstimated: boolean;
+  /** 主线题材（涨停题材 + 全市场题材快照）；用于「同题材最多 2 只」 */
+  themes: string[];
+  industry: string | null;
   limitUpPrice: number;
   limitDownPrice: number;
   /** 形态一句话描述 */
@@ -78,6 +85,8 @@ export interface TomorrowPick {
 export interface TomorrowPicksResult {
   asOf: string;
   nextTradeDate: string;
+  /** 下一交易日的来源：override = 手工指定；inferred = 按工作日 + 历年固定节假日推断 */
+  nextTradeDateSource: "override" | "inferred";
   preset: TrendPresetId;
   market: {
     breadth: number | null;
@@ -107,11 +116,40 @@ const pctStr = (x: number, d = 1) => (x * 100).toFixed(d) + "%";
 const fmt = (x: number) => x.toFixed(2);
 const avg = (a: number[]) => (a.length ? a.reduce((s, x) => s + x, 0) / a.length : NaN);
 
-/** Next weekday after date (exchange holidays are not known here). */
+/** Next weekday after date. */
 function nextWeekday(date: string) {
   const d = new Date(date + "T00:00:00Z");
   do d.setUTCDate(d.getUTCDate() + 1); while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
   return d.toISOString().slice(0, 10);
+}
+
+/**
+ * Next trading day after asOf, using the DailyBarAll trading calendar (past days only — the future is not in the DB).
+ * Walks forward weekday by weekday and skips a date whose month-day never traded in the earlier years where it was
+ * a weekday (and was closed at least once): fixed-date holidays 元旦 / 劳动节 / 国庆. Lunar holidays (春节 / 清明 / 端午 / 中秋) move every
+ * year and cannot be inferred — pass nextTradeDate explicitly around them.
+ */
+export function estimateNextTradeDate(asOf: string, calendar: string[]): { date: string; skipped: string[] } {
+  if (calendar.length < 250) return { date: nextWeekday(asOf), skipped: [] };
+  const trading = new Set(calendar), first = calendar[0], last = calendar[calendar.length - 1];
+  const years = [...new Set(calendar.map((d) => d.slice(0, 4)))];
+  // 固定节假日：该月日落在工作日的年份里「从未开市」且至少休市一次（国庆 10-05~07 常逢周末，不能要求多年都是工作日）。
+  // 农历节日对应的公历日期在其它年份照常交易，所以不会被误判。
+  const fixedHoliday = (md: string) => {
+    let closed = 0, open = 0;
+    for (const y of years) {
+      const d = `${y}-${md}`;
+      if (d <= first || d >= last || Number.isNaN(Date.parse(d + "T00:00:00Z"))) continue;
+      const wd = new Date(d + "T00:00:00Z").getUTCDay();
+      if (wd === 0 || wd === 6) continue;
+      if (trading.has(d)) open++; else closed++;
+    }
+    return closed >= 1 && open === 0;
+  };
+  const skipped: string[] = [];
+  let d = asOf;
+  for (let k = 0; k < 15; k++) { d = nextWeekday(d); if (fixedHoliday(d.slice(5))) { skipped.push(d); continue; } return { date: d, skipped }; }
+  return { date: nextWeekday(asOf), skipped: [] };
 }
 
 /** Latest date whose bar count looks complete (≥ 80% of the window median). */
@@ -177,9 +215,9 @@ function planDip(strategy: TrendStrategyId, g: Geometry, weak: boolean): BuyPlan
     stop: valid ? stop : null, riskPct: valid && stop ? (mid / stop - 1) * 100 : null,
     when: valid ? [
       `次日低开或盘中回落到 ${fmt(zoneLow)}–${fmt(zoneHigh)}（昨收 ${fmt(c)} 下方，即水下），靠近${s.label} ${fmt(s.level)}`,
-      "分时止跌再买：至少 10–15 分钟不再创新低、下跌缩量，或重新站上分时均价线",
       weak ? "弱市：只买区间下半部，分两笔，第二笔等尾盘确认不破支撑" : "可分两笔：区间上沿先买一半，靠近支撑再补一半",
     ] : [],
+    manualChecks: valid ? ["分时止跌：至少 10–15 分钟不再创新低、下跌缩量，或重新站上分时均价线（没止跌就不买）"] : [],
     skipIf: valid ? [
       `开盘直接低于 ${fmt(zoneLow)}（低开超 ${pctStr(1 - zoneLow / c)}）——支撑已被跳空击穿，放弃`,
       "大盘同时急跌（主要指数日内跌超 1.5%）或所属板块集体跳水",
@@ -193,7 +231,7 @@ function planBox(strategy: TrendStrategyId, g: Geometry): BuyPlan {
   if (!b.isBox) return {
     mode: "横盘低吸", available: false,
     reason: `近6日振幅 ${pctStr(b.range)}${g.r.close <= g.r.ma20 ? "、收盘不在 MA20 上方" : ""}，不是横盘整理形态（需 ≤${pctStr(Math.min(0.12, Math.max(0.06, 2.5 * g.atrPct)))}）`,
-    zoneLow: null, zoneHigh: null, trigger: null, maxChase: null, stop: null, riskPct: null, when: [], skipIf: [],
+    zoneLow: null, zoneHigh: null, trigger: null, maxChase: null, stop: null, riskPct: null, when: [], manualChecks: [], skipIf: [],
   };
   const zoneLow = r2(b.low), zoneHigh = r2(b.low + 0.35 * (b.high - b.low)), stop = r2(Math.max(b.low * 0.98, ((zoneLow + zoneHigh) / 2) * 0.92)); // 箱底下 2%，且风险不超过 8%
   return {
@@ -201,9 +239,9 @@ function planBox(strategy: TrendStrategyId, g: Geometry): BuyPlan {
     riskPct: ((zoneLow + zoneHigh) / 2 / stop - 1) * 100,
     when: [
       `箱体 ${fmt(b.low)}–${fmt(b.high)}（近6日振幅 ${pctStr(b.range)}）内整理，价格回到下沿区域 ${fmt(zoneLow)}–${fmt(zoneHigh)}`,
-      "回落过程缩量（盘中量比 < 1，或成交额低于前一日同期），不放量下杀",
       "箱体中上部不追；可能要等 1–3 个交易日才回到下沿，未回落就不买",
     ],
+    manualChecks: ["回落缩量：盘中量比 < 1，或成交额低于前一日同期；放量下杀不买"],
     skipIf: [
       `放量跌破箱底 ${fmt(b.low)}（量比 > 1.5）——横盘转破位，放弃`,
       `收盘跌破 ${fmt(stop)} 止损`,
@@ -222,10 +260,10 @@ function planChase(strategy: TrendStrategyId, g: Geometry, weak: boolean): BuyPl
     reason: weak ? "市场宽度偏弱（弱市），突破失败率高，今日不追涨，只做低吸" : !fits ? `触发价 ${fmt(trigger)} 已贴近涨停价 ${fmt(g.limitUp)} 或超过追价上限，不追` : null,
     zoneLow: null, zoneHigh: null, trigger, maxChase, stop, riskPct: (trigger / stop - 1) * 100,
     when: [
-      `盘中站上 ${fmt(trigger)}（突破${g.box.isBox ? "箱顶/" : ""}今日最高 ${fmt(base)}），站稳 5 分钟不回落到其下方再买`,
-      "触发时放量：盘中量比 ≥ 1.5，或成交额明显高于前一日同期",
+      `盘中价格站上 ${fmt(trigger)}（突破${g.box.isBox ? "箱顶/" : ""}今日最高 ${fmt(base)}）`,
       `开盘涨幅 ≤ 3%（即开盘价 ≤ ${fmt(c * 1.03)}），且价格不超过最高追价 ${fmt(maxChase)}`,
     ],
+    manualChecks: [`站稳：站上 ${fmt(trigger)} 后 5 分钟不回落到其下方`, "放量：触发时盘中量比 ≥ 1.5，或成交额明显高于前一日同期"],
     skipIf: [
       `开盘或盘中直接越过 ${fmt(maxChase)}——不追，等回踩`,
       "14:30 之后才触发——尾盘突破可靠性差，留到下一交易日再看",
@@ -296,7 +334,16 @@ export interface BuildPicksOptions {
   maxPerStrategy?: number;
   /** Optional one-line backtest summaries per strategy (e.g. from data/trend-backtest/summary.json). */
   backtest?: Partial<Record<TrendStrategyId, string>>;
+  /** All known trading dates (DailyBarAll), ascending — used to infer the next trading day. */
+  calendar?: string[];
+  /** Explicit next trading day (overrides inference; use around lunar holidays). */
+  nextTradeDate?: string;
+  /** stockCode → industry (StockBasic), fallback grouping for the same-theme cap. */
+  industries?: Map<string, string | null>;
 }
+
+/** 同一题材 / 板块最多几只进入买入清单（其余转为观察） */
+export const MAX_PICKS_PER_THEME = 2;
 
 /** Pure: compute picks from an already-loaded data set (DB-free, testable). */
 export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions = {}): TomorrowPicksResult {
@@ -313,7 +360,9 @@ export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions =
   const strong = Number.isFinite(breadth5) && breadth5 >= 0.55 && !weak;
   const regime: "强" | "中性" | "弱" = weak ? "弱" : strong ? "强" : "中性";
   const maxTotal = weak ? 20 : strong ? 50 : 30, perPos = weak ? 5 : 10;
-  const nextTradeDate = nextWeekday(date);
+  const inferred = estimateNextTradeDate(date, opts.calendar ?? data.dates);
+  const nextTradeDate = opts.nextTradeDate ?? inferred.date;
+  // D 的调仓日：今天是本周最后一个交易日 ⇔ 下一交易日落在下一周（与回测 runCore 用真实日历的判定一致）
   const rebalanceDay = weekKey(date) !== weekKey(nextTradeDate);
 
   const picks: TomorrowPick[] = [];
@@ -335,6 +384,7 @@ export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions =
         close: r.close, changePct: (r.close / (g.h[g.h.length - 1]?.close ?? r.close) - 1) * 100,
         ma5: r2(g.ma5), ma10: r2(r.ma10), ma20: r2(r.ma20), ma60: r2(r.ma60), atrPct: g.atrPct * 100, rps60: r.rps60, volumeRatio: r.volumeRatio,
         floatMarketCapYi: r.floatMarketCap ? r.floatMarketCap / 1e8 : null, capEstimated: !!r.capEstimated,
+        themes: data.stockThemes.get(date + "|" + r.stockCode) ?? [], industry: opts.industries?.get(r.stockCode) ?? null,
         limitUpPrice: g.limitUp, limitDownPrice: g.limitDown,
         setup: setupOf(strategy, g), reasons: reasonsOf(strategy, g), plans, preferred,
         exitRules: exitRulesOf(strategy, g, p), positionPct: perPos,
@@ -343,21 +393,39 @@ export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions =
     });
   }
 
+  // 同一题材 / 板块最多 MAX_PICKS_PER_THEME 只进入买入清单：按战法顺序（A→C→D）与名次优先，超出的转为观察。
+  // 分组：主线题材；没有题材归属时用行业。
+  const groupMembers = new Map<string, string[]>();
+  for (const pk of picks) {
+    if (pk.watchOnly || !pk.preferred) continue;
+    const groups = pk.themes.length ? pk.themes : pk.industry ? [pk.industry] : [];
+    const full = groups.find((g) => (groupMembers.get(g)?.length ?? 0) >= MAX_PICKS_PER_THEME);
+    if (full) {
+      pk.watchOnly = true; pk.preferred = null;
+      pk.watchReason = `同题材/板块「${full}」已有 ${MAX_PICKS_PER_THEME} 只（${groupMembers.get(full)!.join("、")}），按规则只观察`;
+      continue;
+    }
+    for (const g of groups) { const a = groupMembers.get(g) ?? []; a.push(pk.stockName); groupMembers.set(g, a); }
+  }
+
   const advice = weak
     ? ["市场偏弱：只做低吸，不追涨；单票 ≤5%，总仓 ≤20%", "优先选水下低吸里止损距离最近（riskPct 最小）的票"]
     : strong
-      ? ["市场偏强：可按计划执行追涨与低吸；单票 ≤10%，总仓 ≤50%（最多 5 只）", "同一题材/板块最多 2 只，避免集中"]
-      : ["市场中性：低吸为主，追涨只做 A 的突破且严格按触发价；单票 ≤10%，总仓 ≤30%", "同一题材/板块最多 2 只"];
+      ? ["市场偏强：可按计划执行追涨与低吸；单票 ≤10%，总仓 ≤50%（最多 5 只）", "同一题材/板块最多 2 只（已自动执行，超出的转为观察）"]
+      : ["市场中性：低吸为主，追涨只做 A 的突破且严格按触发价；单票 ≤10%，总仓 ≤30%", "同一题材/板块最多 2 只（已自动执行，超出的转为观察）"];
   if (Number.isFinite(brokenRate) && brokenRate > 0.35) advice.push(`炸板率 ${pctStr(brokenRate, 0)} 偏高，追涨更要等确认`);
 
   return {
-    asOf: date, nextTradeDate, preset,
+    asOf: date, nextTradeDate, nextTradeDateSource: opts.nextTradeDate ? "override" : "inferred", preset,
     market: { breadth: Number.isFinite(breadth) ? breadth : null, breadth5: Number.isFinite(breadth5) ? breadth5 : null, sentimentStage: stage, limitUpCount: m?.limitUpCount ?? null, brokenRate: Number.isFinite(brokenRate) ? brokenRate : null, regime, maxTotalPositionPct: maxTotal, advice },
     picks, summary,
     notes: [
       `选股 = 回测同一套 select() 条件（参数预设：${preset}）；回测成交口径为「T+1 开盘价买入」。`,
       "水下低吸 / 横盘低吸 / 突破追涨是执行层细化，未经回测验证；价位由支撑位、箱体、ATR 规则推导，不是对明日走势的预测。",
-      `下一交易日按工作日推算为 ${nextTradeDate}，遇节假日顺延。价格为前复权序列，最新交易日即实际价。`,
+      opts.nextTradeDate
+        ? `下一交易日按手工指定为 ${nextTradeDate}。价格为前复权序列，最新交易日即实际价。`
+        : `下一交易日推断为 ${nextTradeDate}（工作日 + 历年固定节假日${inferred.skipped.length ? "，已跳过 " + inferred.skipped.join("、") : ""}）。春节/清明/端午/中秋前后请用 --next 手工指定。价格为前复权序列，最新交易日即实际价。`,
+      "三种买法里标「需人工确认」的条件（分时止跌、站稳 5 分钟、盘中量能）系统不检查，必须人工盯盘，不能当自动信号。",
       "市值缺失时按最近已知市值×价格变化估算（capEstimated=true 标注）。",
       "仅供研究学习，不构成投资建议。",
     ],
@@ -378,8 +446,13 @@ async function readBacktestLines(preset: TrendPresetId): Promise<Partial<Record<
   } catch { return {}; }
 }
 
-export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStrategy?: number } = {}): Promise<TomorrowPicksResult> {
+export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStrategy?: number; nextTradeDate?: string } = {}): Promise<TomorrowPicksResult> {
   const preset = opts.preset ?? "optimized";
-  const [data, backtest] = await Promise.all([loadTrendData({ capFallback: true }), readBacktestLines(preset)]);
-  return buildTomorrowPicks(data, { ...opts, preset, backtest });
+  if (opts.nextTradeDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(opts.nextTradeDate)) throw new Error("nextTradeDate must be YYYY-MM-DD");
+  const [data, backtest, cal, basics] = await Promise.all([
+    loadTrendData({ capFallback: true }), readBacktestLines(preset),
+    db.$queryRaw<Array<{ d: string }>>`SELECT DISTINCT "tradeDate" AS d FROM "DailyBarAll" ORDER BY 1`,
+    db.stockBasic.findMany({ select: { stockCode: true, industry: true } }),
+  ]);
+  return buildTomorrowPicks(data, { ...opts, preset, backtest, calendar: cal.map((x) => String(x.d).slice(0, 10)), industries: new Map(basics.map((b) => [b.stockCode, b.industry])) });
 }

@@ -34,8 +34,14 @@ function PlanBox({ plan, preferred }: { plan: BuyPlan; preferred: boolean }) {
             <span className="text-dim">风险幅度</span><span className="text-right">{plan.riskPct == null ? "—" : plan.riskPct.toFixed(1) + "%"}</span>
           </div>
           <div className="mt-1.5 text-[11px] leading-relaxed">
-            <div className="text-dim">买入条件</div>
+            <div className="text-dim">买入条件（价位 / 时间，可直接核对）</div>
             {plan.when.map((w, i) => <div key={i}>· {w}</div>)}
+            {plan.manualChecks?.length > 0 && (
+              <div className="mt-1 rounded border border-warn/40 bg-warn/5 px-1.5 py-1">
+                <div className="font-semibold text-warn">需人工确认（系统不检查，不是自动信号）</div>
+                {plan.manualChecks.map((w, i) => <div key={i} className="font-medium">· {w}</div>)}
+              </div>
+            )}
             <div className="mt-1 text-dim">放弃条件</div>
             {plan.skipIf.map((w, i) => <div key={i} className="text-fg2">· {w}</div>)}
           </div>
@@ -67,7 +73,7 @@ function PickCard({ p }: { p: TomorrowPick }) {
       {open && (
         <div className="space-y-2 border-t border-border/60 px-3 py-2">
           <div className="text-[11px] text-dim">
-            {p.setup} · MA5/10/20/60 {f2(p.ma5)}/{f2(p.ma10)}/{f2(p.ma20)}/{f2(p.ma60)} · ATR {p.atrPct.toFixed(1)}% · 涨停价 {f2(p.limitUpPrice)} · 建议单票 {p.positionPct}%
+            {p.setup}{p.themes.length ? " · 题材 " + p.themes.join("/") : p.industry ? " · 行业 " + p.industry : ""} · MA5/10/20/60 {f2(p.ma5)}/{f2(p.ma10)}/{f2(p.ma20)}/{f2(p.ma60)} · ATR {p.atrPct.toFixed(1)}% · 涨停价 {f2(p.limitUpPrice)} · 建议单票 {p.positionPct}%
           </div>
           {p.watchReason && <div className="flex items-center gap-1 text-[11px] text-warn"><AlertTriangle className="h-3 w-3" />{p.watchReason}</div>}
           <div className="text-[11px] leading-relaxed">{p.reasons.map((r, i) => <div key={i}>· {r}</div>)}</div>
@@ -124,7 +130,7 @@ export default function PicksView() {
       <section className="rounded border border-border bg-card p-3">
         <div className="flex flex-wrap items-center gap-2 text-[12px]">
           <span className={`rounded px-2 py-0.5 text-[12px] font-medium ${regimeCls(data.market.regime)}`}>市场{data.market.regime}</span>
-          <span>{data.nextTradeDate}（基于 {data.asOf} 收盘）</span>
+          <span>{data.nextTradeDate}{data.nextTradeDateSource === "inferred" ? "（推断）" : ""}（基于 {data.asOf} 收盘）</span>
           <span className="text-dim">5日平均宽度 {pct0(data.market.breadth5)} · 今日 {pct0(data.market.breadth)} · 情绪 {data.market.sentimentStage ?? "N/A"} · 涨停 {data.market.limitUpCount ?? "N/A"} · 炸板率 {pct0(data.market.brokenRate)}</span>
           <span className="ml-auto font-medium">总仓上限 {data.market.maxTotalPositionPct}%</span>
         </div>
