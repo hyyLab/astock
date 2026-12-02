@@ -28,6 +28,7 @@
     "strategies:test-payload": "bun scripts/dev/test-c2a-payload.ts",
     "strategies:test-c2b": "bun scripts/dev/test-c2b.ts",
     "strategies:test-c2c": "bun scripts/dev/test-c2c.ts",
+    "strategies:test-c3": "bun scripts/dev/test-c3.ts",
     "strategies:cli": "bun scripts/strategy-cli.ts",
     "strategies:fixtures": "bun scripts/dev/fixtures-strategy-test.ts",
     "perf:bench": "bun scripts/perf/bench-api.ts",

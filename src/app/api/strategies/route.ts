@@ -1,7 +1,8 @@
-import { db as prisma } from "@/lib/db";
-import { cacheGetTtl, cacheSet } from "@/lib/cache";
-import { collectVersion } from "@/lib/dataVersion";
+import { cacheSet } from "@/lib/cache";
 import { buildStrategyResponse, type StrategyResponse } from "@/lib/services/strategyBuild";
+import {
+  createProductionReadDeps, readStrategy, withReadMeta,
+} from "@/lib/services/strategyRead";
 import { NextResponse } from "next/server";
 
 export const dynamic = "force-dynamic";
@@ -37,6 +38,17 @@ class BuildTimeoutError extends Error {
   constructor(readonly key: string, readonly elapsedMs: number) {
     super(`strategies build timed out after ${elapsedMs}ms`);
     this.name = "BuildTimeoutError";
+  }
+}
+
+/** 受控现算被 cooldown / abandoned cap 拒绝：沿用旧实现的 503（不是 504 超时）。 */
+class ComputeRejectError extends Error {
+  constructor(
+    readonly body: Record<string, unknown>,
+    readonly headers: Record<string, string> = {},
+  ) {
+    super("strategies compute rejected");
+    this.name = "ComputeRejectError";
   }
 }
 
@@ -105,52 +117,71 @@ function startBuild(key: string): BuildEntry {
   return entry;
 }
 
+/**
+ * C3：读路径改为「Snapshot READY → stale(schemaVersion=CURRENT) → 受控现算」。
+ * 三级读取、异常分类、缓存纪律（stale 绝不写目标 key 缓存）、fallback 埋点
+ * 全部在 strategyRead.ts；这里只负责 HTTP 编排与受控现算的 40s / cooldown /
+ * abandon 机制（startBuild 及上面的常量/函数体保持原样，未改口径）。
+ *
+ * 只有「快照不存在」才会调 startBuild；PG 连接失败/超时直接 503 或旧缓存，
+ * 绝不回退全量现算（条款 6，防 DB 挂时继续打 DB 回到 40s 挂死老路）。
+ */
 export async function GET() {
   const requestStartedAt = Date.now();
   try {
-    const asOfStartedAt = Date.now();
-    const [latest, version] = await Promise.all([
-      prisma.boardHistory.findFirst({ orderBy: { tradeDate: "desc" }, select: { tradeDate: true } }),
-      collectVersion(),
-    ]);
-    const asOf = latest?.tradeDate ?? "";
-    console.info("[strategies] asOf SQL", { elapsedMs: Date.now() - asOfStartedAt, returnedRows: latest ? 1 : 0, asOf });
-    // v1 keyed on asOf only: a same-day re-collection (17:35 rerun, 10-day backfill) kept old numbers for the TTL.
-    const key = "strategies:v2:" + asOf + ":" + version;
-
-    // cachedTtl only stores resolved values, but read/write explicitly here so a
-    // late-finishing abandoned build can never be mistaken for a pending cache entry.
-    const hit = cacheGetTtl<StrategyResponse>(key, CACHE_TTL_MS);
-    if (hit !== null) {
-      console.info("[strategies] cache hit", { key, elapsedMs: Date.now() - requestStartedAt });
-      return NextResponse.json(hit);
-    }
-
     // Drop expired cooldown entries (keys are versioned, so the map would otherwise grow forever).
     for (const [k, until] of cooldownUntil) if (until <= Date.now()) cooldownUntil.delete(k);
-    const cooldownMs = (cooldownUntil.get(key) ?? 0) - Date.now();
-    if (cooldownMs > 0) {
-      console.warn("[strategies] cooldown reject", { key, retryAfterMs: cooldownMs, elapsedMs: Date.now() - requestStartedAt });
+
+    const deps = await createProductionReadDeps((key) => {
+      // 受控现算入口：沿用既有 40s 硬超时 / cooldown / abandoned cap 机制。
+      // cooldown 与 cap 的检查在此处执行，与旧实现的 GET 语义一致。
+      const cooldownMs = (cooldownUntil.get(key) ?? 0) - Date.now();
+      if (cooldownMs > 0) {
+        console.warn("[strategies] cooldown reject", { key, retryAfterMs: cooldownMs, elapsedMs: Date.now() - requestStartedAt });
+        throw new ComputeRejectError(
+          { error: "策略构建超时，冷却中", retryAfterMs: cooldownMs },
+          { "Retry-After": String(Math.ceil(cooldownMs / 1000)) },
+        );
+      }
+      if ((abandonedBuilds.get(key) ?? 0) >= MAX_ABANDONED_BUILDS_PER_KEY) {
+        console.warn("[strategies] abandoned cap reject", { key, abandoned: abandonedBuilds.get(key), elapsedMs: Date.now() - requestStartedAt });
+        throw new ComputeRejectError({ error: "后台仍有超时构建，暂不重建" });
+      }
+      let entry = inFlight.get(key);
+      const reused = entry !== undefined;
+      if (!entry) entry = startBuild(key);
+      console.info("[strategies] await build", { key, reused, remainingMs: Math.max(0, entry.startedAt + BUILD_TIMEOUT_MS - Date.now()) });
+      return entry.promise;
+    });
+
+    const result = await readStrategy(deps);
+    if (result.kind === "unavailable") {
+      console.error("[strategies] PG unavailable → 503（不回退全量现算）", {
+        key: result.key, errorKind: result.errorKind, elapsedMs: Date.now() - requestStartedAt,
+      });
       return NextResponse.json(
-        { error: "策略构建超时，冷却中", retryAfterMs: cooldownMs },
-        { status: 503, headers: { "Retry-After": String(Math.ceil(cooldownMs / 1000)) } },
+        { error: result.error ?? "策略快照数据源不可用", errorKind: result.errorKind },
+        { status: 503, headers: { "x-strategies-source": "unavailable", "Cache-Control": "no-store" } },
       );
     }
 
-    let entry = inFlight.get(key);
-    const reused = entry !== undefined;
-    if (!entry) {
-      if ((abandonedBuilds.get(key) ?? 0) >= MAX_ABANDONED_BUILDS_PER_KEY) {
-        console.warn("[strategies] abandoned cap reject", { key, abandoned: abandonedBuilds.get(key), elapsedMs: Date.now() - requestStartedAt });
-        return NextResponse.json({ error: "后台仍有超时构建，暂不重建" }, { status: 503 });
-      }
-      entry = startBuild(key);
-    }
-    console.info("[strategies] await build", { key, reused, remainingMs: Math.max(0, entry.startedAt + BUILD_TIMEOUT_MS - Date.now()) });
-    const response = await entry.promise;
-    console.info("[strategies] request done", { key, reused, elapsedMs: Date.now() - requestStartedAt });
-    return NextResponse.json(response);
+    const meta = result.meta;
+    const headers: Record<string, string> = {
+      "x-strategies-source": meta?.source ?? "unknown",
+    };
+    if (meta?.payloadBytes !== undefined) headers["x-strategies-payload-bytes"] = String(meta.payloadBytes);
+    // stale 结果不进目标 key 的内存缓存（条款 15），也禁止 HTTP 中间层缓存。
+    if (meta?.stale) headers["Cache-Control"] = "no-store";
+    console.info("[strategies] request done", {
+      key: result.key, source: meta?.source, fallback: meta?.fallback,
+      payloadBytes: meta?.payloadBytes, cacheTtlMs: CACHE_TTL_MS,
+      elapsedMs: Date.now() - requestStartedAt,
+    });
+    return NextResponse.json(withReadMeta(result), { status: result.status, headers });
   } catch (e) {
+    if (e instanceof ComputeRejectError) {
+      return NextResponse.json(e.body, { status: 503, headers: { "Cache-Control": "no-store", ...e.headers } });
+    }
     if (e instanceof BuildTimeoutError) {
       // Cleanup already happened once in entry.promise.finally; all waiters land here together.
       console.warn("[strategies] request timeout", { key: e.key, buildElapsedMs: e.elapsedMs, requestElapsedMs: Date.now() - requestStartedAt });

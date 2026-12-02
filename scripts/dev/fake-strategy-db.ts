@@ -16,6 +16,7 @@ import {
   COUNT_RECENT_JOBS_BY_REASON, LIST_TRADE_DATES, LIST_TRADE_DATES_IN_RANGE,
   TABLE_ROW_COUNTS, INVALIDATE_ALL_STATEMENTS,
 } from "../../src/lib/services/strategyC2cSql";
+import { READ_LATEST_TRADE_DATE } from "../../src/lib/services/strategyReadSql";
 import type { SqlRunner } from "../../src/lib/services/strategySqlRunner";
 import type { WorkerDeps, WorkerLogLevel } from "../../src/lib/services/strategyWorker";
 
@@ -338,6 +339,11 @@ export class FakeStrategyDb {
           .map((tradeDate) => ({ tradeDate }));
       case TABLE_ROW_COUNTS:
         return [{ revisions: s.revisions.length, jobs: s.jobs.length, snapshots: s.snapshots.length }];
+
+      // ---- C3：读路径 ----
+      case READ_LATEST_TRADE_DATE:
+        return Object.keys(s.dailyMarket).sort((a, b) => b.localeCompare(a))
+          .slice(0, 1).map((tradeDate) => ({ tradeDate }));
 
       case SQL.READ_CURRENT: {
         const [td, sv, rev, schema] = [String(p[0]), String(p[1]), Number(p[2]), Number(p[3])];

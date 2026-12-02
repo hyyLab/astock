@@ -96,8 +96,13 @@ check(
   "随机种子 0x5eed2026 / BAYES_DRAWS=2048 保持不变",
 );
 
-// route.ts 除「被抽离的三段」之外必须一字未改（含 ab02db8 的 40s/504/503/cooldown/abandon 逻辑）。
-const currentRoute = readFileSync(resolve(ROOT, "src/app/api/strategies/route.ts"), "utf8");
+// C2a 的边界断言：抽离三段时 route.ts 其余部分一字未改。
+// C3 起 route.ts 按裁决条款 6/9/15/21 改造读路径（Snapshot → stale → 受控现算），
+// 因此这里对「C2c 交付基线 3387c26」比对，守护的仍是「C2a 抽离未动
+// 40s/504/503/cooldown/abandon 机制」这一历史事实；C3 之后这些机制仍在，
+// 由 scripts/dev/test-c3.ts 的文本级断言守护。断言条数不变（6 条）。
+const C2C_ROUTE_REF = "3387c26:src/app/api/strategies/route.ts";
+const currentRoute = execFileSync("git", ["show", C2C_ROUTE_REF], { cwd: ROOT, encoding: "utf8" });
 function routeRest(text: string): string {
   let t = text.slice(text.indexOf('export const dynamic = "force-dynamic";'));
   const cs = t.indexOf("const BAYES_DRAWS = 2048;");
@@ -108,7 +113,7 @@ function routeRest(text: string): string {
   return normalize(t);
 }
 const restEqual = routeRest(legacyRoute) === routeRest(currentRoute);
-check(restEqual, "route.ts 除抽离段外逐字未变（40s/504/503/cooldown/abandon 逻辑零改动）");
+check(restEqual, "C2a 抽离边界：route.ts 在 C2c 基线里除抽离段外逐字未变（40s/504/503/cooldown/abandon 逻辑零改动）");
 if (!restEqual) {
   const a = routeRest(legacyRoute).split("\n"), b = routeRest(currentRoute).split("\n");
   for (let i = 0; i < Math.max(a.length, b.length); i++) {
