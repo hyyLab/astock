@@ -48,9 +48,10 @@ bun scripts/backfill-float-cap.ts --mode report
 bun scripts/backfill-float-cap.ts --mode history --codes 600519,000001,300750,688981,830799 --dry-run
 
 # 2) 全量历史回填（默认区间 = DailyBarAll 最早 ~ 最新日期）
-#    每只股票 2 个请求；默认并发 2、请求间隔 250ms，5000 只股票约 1–1.5 小时；中断后直接重跑会从断点继续
+#    每只股票 2 个请求（顺序发出）；默认 1 个并发、请求间隔 350ms，5000 只约 1.5–2 小时；中断后直接重跑会从断点继续
 bun scripts/backfill-float-cap.ts --mode history
-bun scripts/backfill-float-cap.ts --mode history --retry-failed      # 重试失败的股票
+bun scripts/backfill-float-cap.ts --mode failures                    # 按原因汇总失败
+bun scripts/backfill-float-cap.ts --mode history --retry-failed --recheck   # 重试失败 + 复查「已完成但没补上」的股票
 
 # 3) 每天采集后（或设置 CAP_DAILY_FILL=1 自动执行）
 bun scripts/backfill-float-cap.ts --mode daily
@@ -67,7 +68,11 @@ bun run backtest:trend all --end 2024-07-31
 
 - 股票池取 DailyBarAll 中出现过的代码。已退市并从数据源消失的股票，股本接口可能查不到，会列在「无股本变动记录」里，这部分市值不补，和 DailyBarAll 本身的幸存者偏差一致
 - 日增量用「今天的流通股本」去推最近 15 天的市值：这 15 天里如果有解禁或增发，变动之前那几天会有误差（标记为 `ESTIMATED`）。历史模式按每次股本变动精确计算，没有这个误差
-- 东方财富接口无授权、有限流；遇到 HTTP 错误会自动重试 3 次，失败的股票写进 progress 文件，用 `--retry-failed` 补跑
+- 东方财富接口无授权、有限流。限流时可能返回 HTTP 403/429/5xx、HTML 页面、超时，也可能是「HTTP 200 但 `data:null`」。处理方式：
+  - 单个请求指数退避 5 次（2/4/8/16 秒）
+  - 连续失败时所有并发一起冷却（10 秒起翻倍，最长 5 分钟），并自动降到 1 个并发
+  - **连续 20 只失败就保存进度并退出**，休息 30–60 分钟后再用 `--retry-failed` 续跑，必要时加 `--gap-ms 800`
+- 2026-12-02 之前的版本会把「HTTP 200 但 `data:null`」当成没有日线，并把这只股票标记为完成，导致被静默跳过。用旧版跑过的进度请加 `--recheck`：已完成、但区间内市值覆盖率 < 90% 的股票会重新排队
 
 ## 本地验证（已在合成数据上跑通）
 

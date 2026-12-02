@@ -30,22 +30,32 @@ export const CAP_DAILY_VERSION = "cap-daily-v1";
 export type HttpJson = (url: string, label: string) => Promise<unknown>;
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-export function defaultHttp(gapMs = 250): HttpJson {
+/** Raised for responses that look like throttling / blocking, so callers can back off globally. */
+export class ThrottleError extends Error {}
+/**
+ * Eastmoney HTTP with exponential backoff (2s, 4s, 8s, 16s + jitter, 5 attempts).
+ * Throttling shows up as HTTP 403/429/5xx, an HTML page instead of JSON, timeouts or connection resets;
+ * after the last attempt those are rethrown as ThrottleError.
+ */
+export function defaultHttp(gapMs = 350): HttpJson {
   return async (url, label) => {
     let last: unknown;
-    for (let n = 1; n <= 3; n++) {
+    for (let n = 1; n <= 5; n++) {
       try {
-        const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0", Referer: "https://quote.eastmoney.com/", Accept: "application/json,text/plain,*/*" }, signal: AbortSignal.timeout(20000) });
-        if (!r.ok) throw new Error("HTTP " + r.status);
-        const j = await r.json();
+        const r = await fetch(url, { headers: { "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36", Referer: "https://quote.eastmoney.com/", Accept: "application/json,text/plain,*/*" }, signal: AbortSignal.timeout(20000) });
+        if (!r.ok) throw new ThrottleError(`HTTP ${r.status}`);
+        const text = await r.text();
+        let j: unknown;
+        try { j = JSON.parse(text); } catch { throw new ThrottleError("non-JSON response: " + text.slice(0, 80).replace(/\s+/g, " ")); }
         await sleep(gapMs);
         return j;
       } catch (e) {
         last = e;
-        if (n < 3) await sleep(400 * n);
+        if (n < 5) await sleep(2000 * 2 ** (n - 1) + Math.random() * 1000);
       }
     }
-    throw new Error(label + " failed: " + String(last));
+    const msg = `${label}: ${last instanceof Error ? last.message : String(last)}`;
+    throw last instanceof ThrottleError || /timeout|abort|ECONNRESET|socket|fetch failed/i.test(msg) ? new ThrottleError(msg) : new Error(msg);
   };
 }
 
@@ -65,7 +75,9 @@ export async function fetchEquityHistory(code: string, http: HttpJson): Promise<
       filter: `(SECUCODE="${code}.${secuSuffix(code)}")`, pageNumber: String(page), pageSize: "200",
       sortTypes: "1", sortColumns: "END_DATE", source: "HSF10", client: "PC",
     });
-    const j = (await http("https://datacenter.eastmoney.com/securities/api/data/v1/get?" + q, "equity " + code)) as { success?: boolean; result?: { pages?: number; data?: Array<Record<string, unknown>> } | null };
+    const j = (await http("https://datacenter.eastmoney.com/securities/api/data/v1/get?" + q, "equity " + code)) as { success?: boolean; code?: number; message?: string; result?: { pages?: number; data?: Array<Record<string, unknown>> } | null };
+    // success=false + 9201「返回数据为空」= 这只股票确实没有记录；其它 success=false 视为接口异常（不能当成「无数据」静默跳过）
+    if (j?.success === false && j.code !== 9201 && !/数据为空/.test(j.message ?? "")) throw new Error(`equity ${code}: success=false code=${j.code} ${j.message ?? ""}`);
     const rows = j?.result?.data ?? [];
     for (const r of rows) {
       const date = String(r.END_DATE ?? "").slice(0, 10), shares = num(r.LISTED_A_SHARES) ?? num(r.FREE_SHARES) ?? num(r.UNLIMITED_SHARES);
@@ -81,7 +93,9 @@ export interface RawBar { date: string; open: number; close: number; high: numbe
 /** 不复权日 K（与 backfill-history.ts 同接口；字段 f51..f61 → date,open,close,high,low,vol,amount,振幅,涨跌幅,涨跌额,换手率）。 */
 export async function fetchRawKline(code: string, start: string, end: string, http: HttpJson): Promise<RawBar[]> {
   const q = new URLSearchParams({ secid: secid(code), ut: "7eea3edcaed734bea9cbfc24409ed989", fields1: "f1,f2,f3,f4,f5,f6", fields2: "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61", klt: "101", fqt: "0", beg: ymd(start), end: ymd(end), lmt: "5000" });
-  const j = (await http("https://push2his.eastmoney.com/api/qt/stock/kline/get?" + q, "kline " + code)) as { data?: { klines?: string[] } | null };
+  const j = (await http("https://push2his.eastmoney.com/api/qt/stock/kline/get?" + q, "kline " + code)) as { rc?: number; data?: { klines?: string[] } | null };
+  // 被限流时常见 HTTP 200 + data:null（rc≠0）。以前当成「没有日线」并标记完成，会静默漏掉股票——现在一律当失败。
+  if (!j?.data) throw new ThrottleError(`kline ${code}: data=null rc=${j?.rc ?? "?"}`);
   const out: RawBar[] = [];
   for (const line of j?.data?.klines ?? []) {
     const x = String(line).split(",");
@@ -143,7 +157,9 @@ export interface StockBackfillResult {
 /** 单只股票历史回填。 */
 export async function backfillStockHistory(code: string, name: string, start: string, end: string, http: HttpJson, opts: { overwrite?: boolean; dryRun?: boolean } = {}): Promise<StockBackfillResult> {
   const fetchFrom = new Date(Date.parse(start + "T00:00:00Z") - 45 * 86400000).toISOString().slice(0, 10); // 多取 ~30 个交易日算昨收/量比
-  const [equity, bars] = await Promise.all([fetchEquityHistory(code, http), fetchRawKline(code, fetchFrom, end, http)]);
+  // 顺序请求（不并发），降低瞬时请求密度
+  const equity = await fetchEquityHistory(code, http);
+  const bars = equity.length ? await fetchRawKline(code, fetchFrom, end, http) : [];
   const res: StockBackfillResult = { code, bars: 0, inserted: 0, updated: 0, noEquity: equity.length === 0, beforeFirstRecord: 0, checkRatios: [] };
   if (!equity.length || !bars.length) return res;
   const existing = await db.dailyStock.findMany({ where: { stockCode: code, tradeDate: { gte: start, lte: end } }, select: { tradeDate: true, floatMarketCap: true } });
