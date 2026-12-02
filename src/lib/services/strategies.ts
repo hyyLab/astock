@@ -87,12 +87,19 @@ export async function getStrategyBundle(): Promise<StrategyBundle> {
   const [bh, lu, sd] = await Promise.all([
     // perf: project only the columns read by this bundle and the two shared-read strategies.
     // LimitUp's themeEvidence / themesNewsEnriched JSON blobs were the bulk of the payload and are unused here.
+    // No date window on any of these three queries: promotion chains, rolling seal-strength
+    // percentiles and sentiment buckets are computed over the *entire* collected window, so
+    // cutting history would silently change strategy semantics. Payload is bounded by columns.
     prisma.boardHistory.findMany({ orderBy: { tradeDate: "asc" }, select: { tradeDate: true, stockCode: true, boardCount: true } }),
     prisma.limitUp.findMany({
       orderBy: { tradeDate: "asc" },
       select: { tradeDate: true, stockCode: true, boardCount: true, firstLimitTime: true, isRebound: true, closePrice: true, sealAmount: true, floatMarketCap: true, themes: true, industry: true },
     }),
-    prisma.sentimentDaily.findMany({ orderBy: { tradeDate: "asc" } }),
+    prisma.sentimentDaily.findMany({
+      orderBy: { tradeDate: "asc" },
+      // Skip promotionDetails JSON and the unused count/seal blobs; only these 5 fields are read below.
+      select: { tradeDate: true, sentimentTemperature: true, yesterdayLimitAvg: true, yesterdayRedCount: true, yesterdayCount: true },
+    }),
   ]);
   console.info("[strategies] shared SQL", { elapsedMs: Date.now() - sqlStartedAt, returnedRows: bh.length + lu.length + sd.length, rowCounts: { boardHistory: bh.length, limitUp: lu.length, sentimentDaily: sd.length } });
   const [sealStrength, sectorFirstSeal] = await Promise.all([

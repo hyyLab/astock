@@ -190,6 +190,9 @@ function percentileOf(sortedPool: number[], x: number) {
 export async function getSealStrengthBacktest(shared?: { limitUps: LimitUpLite[]; boardHistory: Array<{ tradeDate: string; stockCode: string; boardCount: number | null }>; }): Promise<SealStrengthBacktest> {
   const sqlStartedAt = Date.now();
   const [calendar, limitUps, boardHistory] = await Promise.all([
+    // 交易日历必须覆盖完整历史：T+1..T+5 前瞻收益与 60 日滚动分位都按 dates 下标定位，
+    // 加时间窗口会截断历史、改变回测语义。全表只投影 tradeDate（唯一需要的列），
+    // 不拉回指数/成交额等大字段；耗时见 [strategies] sealStrength SQL rows。
     prisma.dailyMarket.findMany({ select: { tradeDate: true }, orderBy: { tradeDate: "asc" } }),
     shared ? Promise.resolve(shared.limitUps) : prisma.limitUp.findMany({
       select: { tradeDate: true, stockCode: true, closePrice: true, sealAmount: true, floatMarketCap: true, boardCount: true },
@@ -199,6 +202,13 @@ export async function getSealStrengthBacktest(shared?: { limitUps: LimitUpLite[]
       orderBy: { tradeDate: "asc" },
     }),
   ]);
+  // 输入查询（日历/涨停/连板）单独打点，与后面的 pair SQL 耗时区分开。
+  console.info("[strategies] sealStrength input SQL", {
+    elapsedMs: Date.now() - sqlStartedAt,
+    calendarDays: calendar.length,
+    limitUpRows: limitUps.length,
+    boardHistoryRows: boardHistory.length,
+  });
   const dates = calendar.map((row) => row.tradeDate);
   const indexOf = new Map(dates.map((d, i) => [d, i]));
   const boardByKey = new Map(boardHistory.map((row) => [`${row.tradeDate}|${row.stockCode}`, row]));

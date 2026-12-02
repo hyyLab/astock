@@ -117,9 +117,9 @@ export function sharesAsOf(equity: EquityPoint[], date: string): { shares: numbe
   return lo === 0 ? { shares: equity[0].listedAShares, beforeFirst: true } : { shares: equity[lo - 1].listedAShares, beforeFirst: false };
 }
 
-type DailyStockInsert = Prisma.DailyStockCreateManyInput;
+export type DailyStockInsert = Prisma.DailyStockCreateManyInput;
 
-function rowFromBar(code: string, name: string, bars: Array<{ date: string; open: number; high: number; low: number; close: number; volume: number; amount: number; turnoverRate: number | null }>, i: number, cap: number, fieldVersion: string, dataQuality: string): DailyStockInsert | null {
+export function rowFromBar(code: string, name: string, bars: Array<{ date: string; open: number; high: number; low: number; close: number; volume: number; amount: number; turnoverRate: number | null }>, i: number, cap: number, fieldVersion: string, dataQuality: string): DailyStockInsert | null {
   const b = bars[i], p = bars[i - 1];
   if (!p) return null; // 没有昨收无法算涨跌幅/涨跌停，跳过（只影响区间第一根）
   const vols = bars.slice(Math.max(0, i - 20), i).map((x) => x.volume);
@@ -134,7 +134,7 @@ function rowFromBar(code: string, name: string, bars: Array<{ date: string; open
   };
 }
 
-async function writeCaps(inserts: DailyStockInsert[], updates: Array<{ date: string; code: string; cap: number }>, overwrite: boolean) {
+export async function writeCaps(inserts: DailyStockInsert[], updates: Array<{ date: string; code: string; cap: number }>, overwrite: boolean) {
   let inserted = 0, updated = 0;
   for (let i = 0; i < inserts.length; i += 1000) inserted += (await db.dailyStock.createMany({ data: inserts.slice(i, i + 1000), skipDuplicates: true })).count;
   for (let i = 0; i < updates.length; i += 2000) {
@@ -259,12 +259,13 @@ export async function fillRecentDays(http: HttpJson, opts: { days?: number; toda
   return { dates, inserted: w.inserted, updated: w.updated, skippedNoShares, snapshotDate };
 }
 
-/** 月度覆盖率：DailyBarAll 的 (日期, 股票) 中有正流通市值的比例。 */
-export async function capCoverageByMonth(start: string, end: string) {
+/** 月度覆盖率：DailyBarAll 的 (日期, 股票) 中有正流通市值的比例；prefix 用于只看某一段代码。 */
+export async function capCoverageByMonth(start: string, end: string, prefix?: string) {
+  const scope = prefix ? Prisma.sql`AND b."stockCode" LIKE ${prefix + "%"}` : Prisma.empty;
   const rows = await db.$queryRaw<Array<{ m: string; bars: bigint; caps: bigint }>>`
     SELECT substr(b."tradeDate", 1, 7) AS m, count(*) AS bars, count(d."floatMarketCap") AS caps
     FROM "DailyBarAll" b LEFT JOIN "DailyStock" d ON d."tradeDate" = b."tradeDate" AND d."stockCode" = b."stockCode" AND d."floatMarketCap" > 0
-    WHERE b."tradeDate" >= ${start} AND b."tradeDate" <= ${end} GROUP BY 1 ORDER BY 1`;
+    WHERE b."tradeDate" >= ${start} AND b."tradeDate" <= ${end} ${scope} GROUP BY 1 ORDER BY 1`;
   return rows.map((r) => ({ month: r.m, bars: Number(r.bars), caps: Number(r.caps), coverage: Number(r.bars) ? Number(r.caps) / Number(r.bars) : 0 }));
 }
 

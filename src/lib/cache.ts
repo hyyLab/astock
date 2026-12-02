@@ -27,6 +27,17 @@ export function cacheSet(key: string, data: unknown): void {
   store.set(key, { ts: Date.now(), data });
 }
 
+/**
+ * 按自定义 TTL 只读缓存（不回源）。命中返回数据，未命中/过期返回 null。
+ * 与 cachedTtl 的区别：绝不缓存 pending Promise，调用方可以自己决定何时写入成功结果。
+ * 仅适用于结果不为 null 的缓存项（策略接口返回的恒为对象）。
+ */
+export function cacheGetTtl<T>(key: string, ttlMs: number): T | null {
+  const hit = store.get(key);
+  if (hit && Date.now() - hit.ts <= ttlMs) return hit.data as T;
+  return null;
+}
+
 /** 读缓存或回源计算后写缓存（默认 TTL 60s） */
 export async function cached<T>(key: string, loader: () => Promise<T>): Promise<T> {
   const hit = cacheGet<T>(key);
