@@ -8,7 +8,8 @@ function rng(seed: number) {
 }
 function gauss(r: () => number) { const u = Math.max(1e-12, r()), v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
 
-export function buildSyntheticTrendData(opts: { stocks?: number; days?: number; seed?: number } = {}): TrendDataSet {
+/** Raw synthetic bars + calendar (also used to seed a throwaway test database). Prices are on the 0.01 grid. */
+export function generateSyntheticBars(opts: { stocks?: number; days?: number; seed?: number } = {}) {
   const nStocks = opts.stocks ?? 500, nDays = opts.days ?? 300, r = rng(opts.seed ?? 42);
   const calendar: string[] = [];
   const d = new Date(Date.UTC(2025, 0, 2));
@@ -16,8 +17,10 @@ export function buildSyntheticTrendData(opts: { stocks?: number; days?: number; 
   const market = calendar.map(() => 0); let mk = 0;
   for (let i = 0; i < nDays; i++) { mk = 0.97 * mk + 0.004 * gauss(r); market[i] = mk; }
   const bars: TrendBar[] = [];
+  const shares = new Map<string, number>();
   for (let s = 0; s < nStocks; s++) {
-    const code = String(600000 + s), sharesFloat = (2 + r() * 60) * 1e8;
+    const code = String(600000 + s), sharesFloat = Math.round((2 + r() * 60) * 1e8);
+    shares.set(code, sharesFloat);
     let price = 5 + r() * 45, drift = 0, baseVol = 5e4 * (0.5 + r());
     for (let i = 0; i < nDays; i++) {
       if (r() < 0.02) drift = (r() - 0.45) * 0.012; // regime switch per stock
@@ -29,6 +32,11 @@ export function buildSyntheticTrendData(opts: { stocks?: number; days?: number; 
         floatMarketCap: sharesFloat * price, stockName: "S" + code, listingDate: "2010-01-01", status: "active", isSt: false, isSuspended: false, limitRate: 0.1, tradingAge: 500 + i });
     }
   }
+  return { calendar, bars, shares, nStocks, nDays };
+}
+
+export function buildSyntheticTrendData(opts: { stocks?: number; days?: number; seed?: number } = {}): TrendDataSet {
+  const { calendar, bars, nStocks, nDays } = generateSyntheticBars(opts);
   const barsByDate = buildFeatures(bars);
   const stages = ["冰点", "修复", "升温", "高潮", "极强"];
   const marketByDate = new Map<string, MarketDay>();
