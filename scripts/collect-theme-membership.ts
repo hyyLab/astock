@@ -7,6 +7,11 @@ import { mkdirSync, writeFileSync, existsSync, readFileSync } from "node:fs";
 import { db } from "../src/lib/db";
 import { defaultHttp, fetchMarketSnapshot, type HttpJson } from "../src/lib/collector/floatCap";
 import { buildMembership, loadThemeSnapshots, sameMembership, writeSnapshot } from "../src/lib/collector/themeUniverse";
+// C2c 条款 24：题材成分快照参与 B_LIMITUP_MIDCAP 的题材归属输入 → 纳入标脏。
+// 只在「真的写了 DB 快照」时标脏；--dry-run 与无变化的运行不标脏。
+import { flagStrategyDirtyForDates } from "../src/lib/services/strategyFixHook";
+
+const touchedDates = new Set<string>();
 
 const argv = process.argv.slice(2);
 const arg = (k: string, d?: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
@@ -41,7 +46,7 @@ async function main() {
   const snapshots = await loadThemeSnapshots(date);
   const prev = snapshots[snapshots.length - 1];
   const changed = !prev || !sameMembership(prev.membership, membership);
-  if (changed && !dryRun) await writeSnapshot(date, membership, false);
+  if (changed && !dryRun) { await writeSnapshot(date, membership, false); touchedDates.add(date); }
 
   // 5) 可选：近似历史快照（用今天的名称/行业/规则代表 since 之后的历史，dataQuality=APPROX）
   const since = arg("--backfill-since");
@@ -49,7 +54,7 @@ async function main() {
   if (since) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(since) || since >= date) throw new Error("--backfill-since must be YYYY-MM-DD before --date");
     const earliest = (await loadThemeSnapshots(since))[0];
-    if (!earliest && !dryRun) { await writeSnapshot(since, membership, true); backfilled = true; }
+    if (!earliest && !dryRun) { await writeSnapshot(since, membership, true); touchedDates.add(since); backfilled = true; }
   }
 
   const lines = [
@@ -63,4 +68,9 @@ async function main() {
   writeFileSync(`data/theme-universe/${date}.md`, lines.join("\n"));
   console.log(lines.slice(2, 6).join("\n") + `\n→ data/theme-universe/${date}.md`);
 }
-main().then(() => process.exit(0)).catch((e) => { console.error("[collect-theme-membership]", e); process.exit(1); });
+main()
+  .then(async () => {
+    if (touchedDates.size) await flagStrategyDirtyForDates([...touchedDates], "collect-theme-membership");
+    process.exit(0);
+  })
+  .catch((e) => { console.error("[collect-theme-membership]", e); process.exit(1); });

@@ -1,5 +1,9 @@
 import {appendFileSync,existsSync,mkdirSync,readFileSync,statSync,truncateSync,writeFileSync,renameSync} from "node:fs";
 import {resolve} from "node:path";
+// C2c 条款 24：日线是 strategySealStrength T+1..T+5 前瞻的输入 → 纳入。
+// 注意：本脚本只产出 CSV，真正入库由 import-daily-bars.ts 完成（那里按 CSV
+// 全量日期标脏）。为避免历史回填风暴，这里只标脏最近窗口（可用 env 放大）。
+import {flagStrategyDirtyForDates,recentDaysWindow} from "../src/lib/services/strategyFixHook";
 type Stock={stockCode:string;stockName:string;market:"SH"|"SZ"|"BJ"|"UNKNOWN";floatMarketCap:number|null;delisted:boolean};
 type Bar={tradeDate:string;stockCode:string;open:number;high:number;low:number;close:number;volume:number;amount:number};
 type Progress={version:1;start:string;end:string;completedCodes:string[];rows:number;csvOffset:number;updatedAt:string};
@@ -36,5 +40,8 @@ const lines=readFileSync(file,"utf8").split(/\r?\n/).filter(Boolean),body=lines.
 const samples=makeSamples(resolve("data/trend-backtest/intraday-aggregate/intraday-sampled-bar-proxy.csv"),start,end),sampleFile=resolve(out,"proxy-vs-real-sample-50.csv");
 writeFileSync(sampleFile,["tradeDate,stockCode,proxyOpen,proxyHigh,proxyLow,proxyClose,actualOpen,actualHigh,actualLow,actualClose",...samples.map(x=>x.map(csv).join(","))].join("\n")+"\n");
 const missing=stocks.filter(s=>!done.has(s.stockCode));writeFileSync(resolve(out,"collection-report.md"),["# 全市场日线采集报告","","请求区间："+start+" ~ "+end,"股票池："+stocks.length,"已完成股票："+done.size,"失败/未完成股票："+missing.length,"CSV 总条数："+body.length,"CSV 股票数："+codes.size,"CSV 日期范围："+(dates[0]||"N/A")+" ~ "+(dates.at(-1)||"N/A"),"数据源：Eastmoney push2his 日K，klt=101，fqt=1 前复权；volume 单位手，amount 单位元。限速 "+gap+"ms，最多重试3次。","前复权价用于趋势特征，不是历史真实成交价；T+1真实成交模拟应使用不复权价格或正确还原公司行为。","当前 clist 是当前证券池：名称带退市/摘牌的证券保留并标记；已从当前列表移除的历史退市证券无法由该接口恢复。","停牌无K线不前向填充；失败或空数据代码不 checkpoint，重跑续采。progress 保存完成代码和 CSV 字节偏移。","代理核对样本："+sampleFile+"；最多10只×5日期，真实OHLC留空；依赖之前生成的 IntradaySnap 代理CSV。","备用 Tencent fqkline：param=symbol,day,start,end,count,qfq；常见返回行不稳定包含成交额，故未选作主源。"].join("\n")+"\n");
-console.log("done rows="+body.length+" stocks="+codes.size+" completed="+done.size+"/"+stocks.length);if(missing.length)process.exitCode=2;}
+console.log("done rows="+body.length+" stocks="+codes.size+" completed="+done.size+"/"+stocks.length);
+const window=[...new Set(dates)].sort().slice(-recentDaysWindow());
+console.log("[C2c] 策略标脏窗口：最近 "+window.length+" 个交易日（全量历史由 import-daily-bars 入库时标脏）");
+await flagStrategyDirtyForDates(window,"collect-daily-bars");if(missing.length)process.exitCode=2;}
 main().catch(e=>{console.error("[collect-daily-bars]",e);process.exitCode=1;});

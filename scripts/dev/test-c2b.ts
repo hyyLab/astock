@@ -70,6 +70,18 @@ function callCount(db: FakeStrategyDb, sql: string): number {
 }
 function read(rel: string): string { return readFileSync(resolve(ROOT, rel), "utf8"); }
 
+/**
+ * C2b 交付基线（7ba7d86）。第 13 组断言的是「C2b 当时没有挂修正脚本钩子」，
+ * C2c 起这些脚本按裁决条款 24 逐个挂钩，故这里必须读基线而非当前工作区，
+ * 否则 C2b 回归会在 C2c 之后永远失败。C2c 的挂载由 test-c2c.ts 负责验证。
+ */
+const C2B_BASELINE = "7ba7d86";
+function readAtBaseline(rel: string): string {
+  const r = spawnSync("git", ["show", `${C2B_BASELINE}:${rel}`], { cwd: ROOT, encoding: "utf8" });
+  if (r.status !== 0) throw new Error(`git show ${C2B_BASELINE}:${rel} 失败：${r.stderr}`);
+  return r.stdout;
+}
+
 // ------------------------------------------------------------
 headline(1, "C1 / C2a 回归（157 + 40 项断言不破坏）");
 {
@@ -375,7 +387,7 @@ headline(12, "条款 16 落地：三个采集入口同步 await（after() 不作
 }
 
 // ------------------------------------------------------------
-headline(13, "C2c 边界：修正脚本本段不挂钩");
+headline(13, "C2c 边界：修正脚本在 C2b 基线里不挂钩（读 7ba7d86，不受 C2c 挂载影响）");
 {
   const scripts = [
     "scripts/backfill-float-cap.ts", "scripts/retag-flash-themes.ts",
@@ -383,13 +395,13 @@ headline(13, "C2c 边界：修正脚本本段不挂钩");
     "scripts/collect-theme-membership.ts", "scripts/backfill-history.ts",
   ];
   for (const f of scripts) {
-    const t = read(f);
+    const t = readAtBaseline(f);
     check(!t.includes("markStrategyDataDirty") && !t.includes("strategyDataRevision"),
-      `${f} 未被本段改动`);
+      `${f} 在 C2b 基线里未挂钩子`);
   }
-  const pre = read("src/lib/services/strategyDataRevision.ts");
+  const pre = readAtBaseline("src/lib/services/strategyDataRevision.ts");
   check(pre.includes("C2c 才把它挂到修正脚本") && pre.includes("未创建 Job"),
-    "源码注释明确标脏只是函数实现，挂载属 C2c");
+    "C2b 源码注释明确标脏只是函数实现，挂载属 C2c");
 }
 
 console.log(`\n${pass} PASS, ${failures.length} FAIL`);

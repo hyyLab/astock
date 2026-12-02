@@ -6,6 +6,9 @@
 import { Prisma } from "@prisma/client";
 import { db } from "../../src/lib/db";
 import { generateSyntheticBars } from "../lib/syntheticTrendData";
+// C2c 条款 24：dev 合成库整个重建，不做逐日标脏，直接全量失效策略预计算状态
+// （只清 C1 三张运行时表，不动业务行情表；三表不存在时只告警不建表）。
+import { invalidateAllStrategyState } from "../../src/lib/services/strategyFixHook";
 
 const argv = process.argv.slice(2), arg = (k: string, d: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
 if (!/test/i.test(new URL(process.env.DATABASE_URL ?? "postgresql://x/x").pathname)) throw new Error("refusing: DATABASE_URL database name must contain 'test'");
@@ -38,4 +41,5 @@ for (const b of bars) {
 for (let i = 0; i < ds.length; i += 5000) await db.dailyStock.createMany({ data: ds.slice(i, i + 5000) });
 await db.collectLog.create({ data: { tradeDates: calendar[calendar.length - 1], source: "synthetic", stockCount: codes.length, limitUpCount: 0, durationMs: 0, status: "success" } });
 console.log(`seeded: ${codes.length} stocks, ${calendar.length} days (${calendar[0]}~${calendar[calendar.length - 1]}), DailyBarAll ${bars.length}, DailyStock ${ds.length}`);
+await invalidateAllStrategyState("seed-synthetic-db");
 process.exit(0);

@@ -11,6 +11,11 @@
 // ============================================================
 
 import { PRUNE, SQL, WORKER } from "../../src/lib/services/strategyContract";
+import {
+  ENSURE_REVISION_ROWS, LIST_FAILED_JOBS, LIST_GATE_SKIP_PENDING,
+  COUNT_RECENT_JOBS_BY_REASON, LIST_TRADE_DATES, LIST_TRADE_DATES_IN_RANGE,
+  TABLE_ROW_COUNTS, INVALIDATE_ALL_STATEMENTS,
+} from "../../src/lib/services/strategyC2cSql";
 import type { SqlRunner } from "../../src/lib/services/strategySqlRunner";
 import type { WorkerDeps, WorkerLogLevel } from "../../src/lib/services/strategyWorker";
 
@@ -296,6 +301,44 @@ export class FakeStrategyDb {
           .slice(0, limit)
           .map((tradeDate) => ({ tradeDate }));
       }
+      // ---- C2c：CLI status / 修正脚本钩子 ----
+      case LIST_FAILED_JOBS: {
+        const limit = Number(p[0]);
+        return s.jobs.filter((j) => j.status === "FAILED")
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, limit)
+          .map((j) => ({ ...j }));
+      }
+      case LIST_GATE_SKIP_PENDING: {
+        const limit = Number(p[0]);
+        return s.jobs.filter((j) => j.status === "PENDING" && (j.lastError ?? "").startsWith("gate-skip:"))
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .slice(0, limit)
+          .map((j) => ({ id: j.id, tradeDate: j.tradeDate, attempts: j.attempts,
+            lastError: j.lastError, notBeforeAt: j.notBeforeAt, updatedAt: j.updatedAt }));
+      }
+      case COUNT_RECENT_JOBS_BY_REASON: {
+        // fake 没有真实时间窗，用 createdAt + 30min 模拟（与 CLI 传入的分钟数无关，够验收口径）。
+        const cutoff = s.nowMs - 30 * 60_000;
+        const counts: Record<string, number> = {};
+        for (const j of s.jobs) {
+          if (j.createdAt < cutoff) continue;
+          const key = j.reason ?? "";
+          counts[key] = (counts[key] ?? 0) + 1;
+        }
+        return Object.entries(counts).map(([reason, n]) => ({ reason, n }));
+      }
+      case LIST_TRADE_DATES:
+        return Object.keys(s.dailyMarket).sort((a, b) => b.localeCompare(a))
+          .slice(0, Number(p[0])).map((tradeDate) => ({ tradeDate }));
+      case LIST_TRADE_DATES_IN_RANGE:
+        return Object.keys(s.dailyMarket)
+          .filter((d) => d >= String(p[0]) && d <= String(p[1]))
+          .sort((a, b) => a.localeCompare(b))
+          .map((tradeDate) => ({ tradeDate }));
+      case TABLE_ROW_COUNTS:
+        return [{ revisions: s.revisions.length, jobs: s.jobs.length, snapshots: s.snapshots.length }];
+
       case SQL.READ_CURRENT: {
         const [td, sv, rev, schema] = [String(p[0]), String(p[1]), Number(p[2]), Number(p[3])];
         return s.snapshots
@@ -483,8 +526,30 @@ export class FakeStrategyDb {
         }
         return n;
       }
+      case ENSURE_REVISION_ROWS: {
+        // C2c 边界修复：幂等建行，让后续 MARK_DIRTY_BATCH 全部走 DO UPDATE 分支。
+        const dates = (p[0] as readonly string[]).map(String);
+        let n = 0;
+        for (const d of dates) {
+          if (!s.revisions.some((r) => r.tradeDate === d)) {
+            s.revisions.push({
+              tradeDate: d, revision: 0, lastCollectLogId: 0,
+              dirty: false, dirtyReason: null, updatedAt: s.nowMs,
+            });
+            n++;
+          }
+        }
+        return n;
+      }
+      case INVALIDATE_ALL_STATEMENTS[0]:
+        { const n = s.snapshots.length; s.snapshots = []; return n; }
+      case INVALIDATE_ALL_STATEMENTS[1]:
+        { const n = s.jobs.length; s.jobs = []; return n; }
+      case INVALIDATE_ALL_STATEMENTS[2]:
+        { const n = s.revisions.length; s.revisions = []; return n; }
       case SQL.MARK_DIRTY_BATCH: {
         // 一条 unnest 批量：新行 revision=0，已有行 revision+1，全部标脏（严格按 C1 SQL 语义）。
+        // 注意：C2c 起调用方会先跑 ENSURE_REVISION_ROWS，因此生产路径下不会命中「新行」分支。
         const dates = (p[0] as readonly string[]).map(String);
         const reason = String(p[1]);
         for (const d of dates) {

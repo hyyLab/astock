@@ -26,6 +26,12 @@ import {
 import {
   CURRENT_SNAPSHOT_SCHEMA_VERSION, CURRENT_STRATEGY_VERSION, currentStrategyKey,
 } from "@/lib/services/strategyVersion";
+// C2c 边界修复（本文件在 C2b 文档 §5 已预警）：C1 的 MARK_DIRTY_BATCH 用
+// INSERT ... ON CONFLICT DO UPDATE，对「此前没有 DataRevision 行」的日期插入时
+// dirty 取库默认值 false，对账第①路扫不到。C2c 挂载修正脚本后会真实触发，
+// 故在同一事务内先幂等建行，让所有日期都走 DO UPDATE 分支（revision+1、dirty=true）。
+// 该常量放在 C2cSql 是为了保持 C1 契约文件 strategyContract.ts 零改动。
+import { ENSURE_REVISION_ROWS } from "@/lib/services/strategyC2cSql";
 import { bjDateStr } from "@/lib/time/bj";
 import type { SqlRunner } from "@/lib/services/strategySqlRunner";
 import { prismaSqlRunner } from "@/lib/services/strategySqlRunner";
@@ -224,6 +230,9 @@ export function createStrategyPrecompute(deps: StrategyPrecomputeDeps): Strategy
           for (const r of rows) expanded.add(String(r.tradeDate));
         }
         const dates = [...expanded];
+        // 先确保行存在：新日期也会被 dirty=true 标记，不会被对账漏掉。
+        // 与下面的批量 UPDATE 同一事务，条款 18「事务内批量」不变。
+        await tx.execute(ENSURE_REVISION_ROWS, [dates]);
         await tx.execute(SQL.MARK_DIRTY_BATCH, [dates, input.reason]);
         return dates.length;
       });
