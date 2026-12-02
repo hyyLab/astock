@@ -5,7 +5,7 @@
 // ============================================================
 
 import { runCollection } from "../src/lib/collector/collect";
-import { db, ensureSqlitePragmas, recreatePrismaClient } from "../src/lib/db";
+import { db, ensureSqlitePragmas, isSqliteDatasource, recreatePrismaClient } from "../src/lib/db";
 
 const args = process.argv.slice(2);
 const daysIdx = args.indexOf("--days");
@@ -61,10 +61,12 @@ try {
   console.error("\n[采集失败]", (e as Error).message, "\n", (e as Error).stack);
   exitCode = 1;
 } finally {
-  try {
-    await db.$queryRawUnsafe("PRAGMA wal_checkpoint(TRUNCATE)");
-  } catch (e) {
+  if (isSqliteDatasource()) {
+    try {
+      await db.$queryRawUnsafe("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch (e) {
     console.warn("[WAL checkpoint 失败]", (e as Error).message);
+    }
   }
 }
 process.exit(exitCode);
