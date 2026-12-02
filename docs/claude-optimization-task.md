@@ -54,6 +54,10 @@ bun run backtest:trend all
 - 代码能过 `bunx tsc --noEmit`
 - 打板两个策略：输出分层统计 + 与趋势战法的相关性数字
 
+## 顺手修：全仓 tsc 报错
+
+`bunx tsc --noEmit` 当前有约 79 行报错，集中在 `src/lib/collector/collect.ts`（Prisma createMany 类型）、`src/lib/market/indexQuote.ts` 等历史遗留文件（不是你改的文件）。请顺手全部修掉，验收要求 `bunx tsc --noEmit` 零报错。只修类型问题，不改运行逻辑。
+
 ## 约束
 
 - 不要引入新的第三方依赖
@@ -99,6 +103,7 @@ bun run backtest:trend all
 4. 量化验证：你这边没有本地数据库、跑不了服务，所以请把测速方法写成可执行的脚本/步骤（本地 dev 起服务 + curl 计时 /api/strategies），由我们本地跑，把前后对比数字发给你
 
 约束：只加索引、改查询，不改任何业务逻辑和返回格式。
+
 
 
 
