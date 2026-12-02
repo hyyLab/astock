@@ -85,8 +85,13 @@ function wilsonInterval(successes: number, trials: number): { lower: number; upp
 export async function getStrategyBundle(): Promise<StrategyBundle> {
   const sqlStartedAt = Date.now();
   const [bh, lu, sd] = await Promise.all([
-    prisma.boardHistory.findMany({ orderBy: { tradeDate: "asc" } }),
-    prisma.limitUp.findMany({ orderBy: { tradeDate: "asc" } }),
+    // perf: project only the columns read by this bundle and the two shared-read strategies.
+    // LimitUp's themeEvidence / themesNewsEnriched JSON blobs were the bulk of the payload and are unused here.
+    prisma.boardHistory.findMany({ orderBy: { tradeDate: "asc" }, select: { tradeDate: true, stockCode: true, boardCount: true } }),
+    prisma.limitUp.findMany({
+      orderBy: { tradeDate: "asc" },
+      select: { tradeDate: true, stockCode: true, boardCount: true, firstLimitTime: true, isRebound: true, closePrice: true, sealAmount: true, floatMarketCap: true, themes: true, industry: true },
+    }),
     prisma.sentimentDaily.findMany({ orderBy: { tradeDate: "asc" } }),
   ]);
   console.info("[strategies] shared SQL", { elapsedMs: Date.now() - sqlStartedAt, returnedRows: bh.length + lu.length + sd.length, rowCounts: { boardHistory: bh.length, limitUp: lu.length, sentimentDaily: sd.length } });

@@ -126,7 +126,7 @@ interface EventLeg {
   horizons?: Record<number, number | null>;
 }
 
-interface LimitUpLite {
+export interface LimitUpLite {
   tradeDate: string;
   stockCode: string;
   firstLimitTime: string | null;
@@ -231,11 +231,11 @@ function legFromBars(t: BarLite | undefined, next: BarLite | undefined): EventLe
  * 4) 其余有效时间的涨停股为「跟风」；跟风在事件内先平均，再跨事件汇总
  * 5) 次日指标优先 DailyBarAll，DailyStock 兜底
  */
-export async function getSectorFirstSealBundle(sharedLimitUps?: LimitUp[]): Promise<SectorFirstSealBundle> {
+export async function getSectorFirstSealBundle(sharedLimitUps?: LimitUpLite[]): Promise<SectorFirstSealBundle> {
   const sqlStartedAt = Date.now();
   const [calendar, limitUps] = await Promise.all([
     prisma.dailyMarket.findMany({ select: { tradeDate: true }, orderBy: { tradeDate: "asc" } }),
-    sharedLimitUps ? Promise.resolve(sharedLimitUps as LimitUpLite[]) : prisma.limitUp.findMany({
+    sharedLimitUps ? Promise.resolve(sharedLimitUps) : prisma.limitUp.findMany({
       orderBy: [{ tradeDate: "asc" }, { stockCode: "asc" }],
       select: { tradeDate: true, stockCode: true, firstLimitTime: true, themes: true, industry: true },
     }),
