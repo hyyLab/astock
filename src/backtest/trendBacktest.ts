@@ -86,12 +86,13 @@ export interface TrendStrategyDefinition {
 const DEFAULT_CONFIG:TrendConfig={initialCapital:1_000_000,feeRate:.0015,slippageRate:0,maxPositions:5,maxWeight:.1,maxPortfolioWeight:.5};
 /**
  * Baseline parameters (2026-11-29 candidate rules). These reproduce docs/baseline-backtest-results.md;
- * keys added since then (A.noNewHighDays / A.maxHoldingDays) only lift former hard-coded constants.
+ * keys added since then (A.noNewHighDays / A.maxHoldingDays, A/C capMin / capMax in yuan) only lift former hard-coded
+ * constants. capMin=0 means no floor (e.g. `--set capMin=0` / `--set capMin=30e8` on the CLI).
  */
 export const trendStrategyDefaults:Record<TrendStrategyId,Params>={
-  A_BREAKOUT_60:{breakoutMax:1.03,dayReturnMax:.095,vrMin:1.5,vrMax:4,noNewHighDays:5,maxHoldingDays:20},
+  A_BREAKOUT_60:{breakoutMax:1.03,dayReturnMax:.095,vrMin:1.5,vrMax:4,noNewHighDays:5,maxHoldingDays:20,capMin:50e8,capMax:800e8},
   B_LIMITUP_MIDCAP:{limitUpsMin:30,brokenRateMax:.30,themeLimitUpsMin:3,return20Min:.10,return20Max:.45,vrMin:1.2,vrMax:3.5,highCloseRatio:.92},
-  C_PULLBACK_MA10:{slopeMin:0,pullbackLow:.98,pullbackHigh:1.02,pullbackVolumeMax:.7,maxDrawdown:.07,maxHoldingDays:20},
+  C_PULLBACK_MA10:{slopeMin:0,pullbackLow:.98,pullbackHigh:1.02,pullbackVolumeMax:.7,maxDrawdown:.07,maxHoldingDays:20,capMin:30e8,capMax:500e8},
   D_SIZE_RPS_ROTATION:{rpsMin:.8,tierGap:.03,maxDrawdown:.12,volumeMin:.8,volumeMax:2.5},
 };
 export type TrendPresetId="baseline"|"optimized";
@@ -133,6 +134,19 @@ const clamp=(x:number,lo:number,hi:number)=>Math.max(lo,Math.min(hi,x));
 /** Number of elements <= x in an ascending array. */
 function upperBound(a:number[],x:number){let lo=0,hi=a.length;while(lo<hi){const m=(lo+hi)>>1;if(a[m]<=x)lo=m+1;else hi=m;}return lo;}
 function limitRate(code:string,name:string){const digits=code.replace(/\D/g,"");if(/^(688|689|300|301)/.test(digits))return .20;if(/^(4|8|92)/.test(digits))return .30;if(/ST/i.test(name))return .05;return .10;}
+/**
+ * Limit-up / limit-down close detection.
+ * 1) Exact: the exchange limit price is prevClose×(1±rate) rounded to the cent; the close must sit within half a tick of it.
+ * 2) Relative guard: DailyBarAll is forward-adjusted, and rounding the adjusted series can move a genuine limit close one
+ *    tick away from the recomputed limit price. A move within max(0.1pp, half-tick/prevClose) of the nominal limit also counts.
+ * Replaces the former absolute 0.01-yuan tolerance around the UNROUNDED price, which flagged e.g. 3.00→3.29 (+9.67%) as limit-up.
+ */
+function atLimit(close:number,prev:number,rate:number,dir:1|-1){
+ if(!(prev>0)||!(close>0))return false;
+ const px=Math.round((prev*(1+dir*rate)+Number.EPSILON)*100)/100;
+ if(Math.abs(close-px)<.005+1e-9)return true;
+ return dir*(close/prev-1)>=rate-Math.max(.001,.005/prev);
+}
 function validBar(b:TrendBar){return [b.open,b.high,b.low,b.close,b.volume].every(Number.isFinite)&&b.open>0&&b.high>0&&b.low>0&&b.close>0&&b.volume>0;}
 function rollingBand(a:number[],lo:number,hi:number,fl:number,fh:number){const x=a.filter(Number.isFinite).slice(-60);return x.length>=20?[quantile(x,lo),quantile(x,hi)] as const:[fl,fh] as const;}
 export function buildFeatures(bars:TrendBar[]){
@@ -154,8 +168,8 @@ export function buildFeatures(bars:TrendBar[]){
         high20Close:s20.length?Math.max(...s20.map(x=>x.close)):0,high60:s60.length===60?Math.max(...s60.map(x=>x.high)):0,
         low20:s20.length===20?Math.min(...s20.map(x=>x.low)):0,
         drawdown20:s20.length===20?1-Math.min(...s20.map(x=>x.close))/Math.max(...s20.map(x=>x.close)):Infinity,
-        isOneWord:Math.abs(b.high-b.low)<1e-6,isLimitUp:Math.abs(b.close-prev*(1+b.limitRate))<=.01,
-        isLimitDown:Math.abs(b.close-prev*(1-b.limitRate))<=.01,
+        isOneWord:Math.abs(b.high-b.low)<1e-6,isLimitUp:atLimit(b.close,prev,b.limitRate,1),
+        isLimitDown:atLimit(b.close,prev,b.limitRate,-1),
         atr20:s20.length===20?avg(s20.map((x,j)=>{const pc=rows[i-19+j-1]?.close??x.open;return Math.max(x.high-x.low,Math.abs(x.high-pc),Math.abs(x.low-pc));})):0,
         closePos:b.high>b.low?(b.close-b.low)/(b.high-b.low):.5};
       const a=out.get(b.tradeDate)||[];a.push(f);out.set(b.tradeDate,a);
@@ -209,7 +223,7 @@ function signalA(c:StrategySignalContext,p:Params){
    volOk=r.volumeRatio>=p.vrMin&&r.volumeRatio<=p.vrMax&&(!Number.isFinite(floor)||r.volumeRatio>=floor);
   }else{const [lo,up]=rollingBand(prior.map(x=>x.volumeRatio),.6,.95,p.vrMin,p.vrMax);volOk=r.volumeRatio>=lo&&r.volumeRatio<=up;}
   return r.close/hi>1&&r.close/hi<=p.breakoutMax&&pct(r.close,prior[prior.length-1].close)<p.dayReturnMax
-   &&volOk&&r.ma20>r.ma60&&r.close>r.ma20&&capIn(r,50e8,800e8)
+   &&volOk&&r.ma20>r.ma60&&r.close>r.ma20&&capIn(r,p.capMin??50e8,p.capMax??800e8)
    &&r.rps60>=opt(p,"rpsMin")&&r.closePos>=opt(p,"closePosMin");
  }).sort((a,b)=>b.rps60-a.rps60);
 }
@@ -247,7 +261,7 @@ function signalC(c:StrategySignalContext,p:Params){
   const window=h.slice(-8),last=h[h.length-1];
   const pull=window.some((x,i)=>i>=2&&i<=7&&x.low>=x.ma20*p.pullbackLow&&x.low<=x.ma20*p.pullbackHigh&&x.volumeRatio<=p.pullbackVolumeMax
    &&(!on(p,"useHoldMa60")||x.close>=x.ma60)&&window.slice(i).every((day,j,arr)=>j===0||pct(day.close,arr[j-1].close)>-.07));
-  return capIn(r,30e8,500e8)&&r.close>r.ma60&&r.ma20>r.ma60&&r.ma20Slope10>p.slopeMin
+  return capIn(r,p.capMin??30e8,p.capMax??500e8)&&r.close>r.ma60&&r.ma20>r.ma60&&r.ma20Slope10>p.slopeMin
    &&pull&&r.close>r.open&&r.close>r.ma10&&r.close>r.ma20
    &&r.rps60>=opt(p,"rpsMin")&&r.volumeRatio>=opt(p,"confirmVolMin")&&(!on(p,"useBreakPrevHigh")||r.close>last.high);
  }).sort((a,b)=>b.rps60-a.rps60).slice(0,3);
