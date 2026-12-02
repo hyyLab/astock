@@ -294,6 +294,37 @@ async function main() {
   });
   const analysisDateSet = new Set(signalDates);
   const latestEventRows = outcomes.filter(o => analysisDateSet.has(o.event.date));
+
+  // Reconcile the headline event totals against the actual A/B analysis cohorts.
+  // The event universe spans warm-up + signal dates + asOf; A/B use only signal dates
+  // and require a valid T+1 outcome. A additionally requires a LimitUp source row.
+  // Missing A dimensions (firstLimitTime / volumeRatio / themes) are retained in explicit
+  // null/empty buckets below; they are not silently dropped from the cohort.
+  const outcomeKeys = new Set(outcomes.map(o => key(o.event.date, o.event.code)));
+  const eventAccounting = {
+    hypothesisA: {
+      sealedEventTotal: events.filter(e => e.kind === "sealed").length,
+      outsideSignalWindow: events.filter(e => e.kind === "sealed" && !analysisDateSet.has(e.date)).length,
+      signalWindowWithoutLimitUpRow: events.filter(e => e.kind === "sealed" && analysisDateSet.has(e.date) && !e.limit).length,
+      signalWindowWithLimitUpButNoT1Outcome: events.filter(e => e.kind === "sealed" && analysisDateSet.has(e.date) && !!e.limit && !outcomeKeys.has(key(e.date, e.code))).length,
+      signalWindowWithLimitUpAndT1Outcome: events.filter(e => e.kind === "sealed" && analysisDateSet.has(e.date) && !!e.limit && outcomeKeys.has(key(e.date, e.code))).length,
+      missingFirstLimitTimeInEligibleCohort: latestEventRows.filter(o => o.event.kind === "sealed" && o.event.limit && !o.event.firstLimitTime).length,
+      missingVolumeRatioInEligibleCohort: latestEventRows.filter(o => o.event.kind === "sealed" && o.event.limit && o.event.volumeRatio === null).length,
+      missingThemesInEligibleCohort: latestEventRows.filter(o => o.event.kind === "sealed" && o.event.limit && o.event.themes.length === 0).length,
+    },
+    hypothesisB: {
+      brokenEventTotal: events.filter(e => e.kind === "broken").length,
+      outsideSignalWindow: events.filter(e => e.kind === "broken" && !analysisDateSet.has(e.date)).length,
+      signalWindowWithoutT1Outcome: events.filter(e => e.kind === "broken" && analysisDateSet.has(e.date) && !outcomeKeys.has(key(e.date, e.code))).length,
+      signalWindowWithT1Outcome: events.filter(e => e.kind === "broken" && analysisDateSet.has(e.date) && outcomeKeys.has(key(e.date, e.code))).length,
+    },
+    definitions: {
+      signalWindow: "仅 signalFromDate 至 signalToDate；warm-up 日期和 asOf 当日不进入 A/B 假设分组。",
+      outcome: "事件必须存在同一股票的下一交易日日线，且 next OHLC 通过 validOhlc；缺少 T+1 结果的事件不进入 A/B。",
+      hypothesisAEligibility: "sealed + signal window + LimitUp 表存在对应行 + 有效 T+1 outcome。首封时间/量比/题材字段缺失仍保留在缺失分组，不因这些字段缺失而剔除。",
+      hypothesisBEligibility: "broken + signal window + 有效 T+1 outcome；不要求 LimitUp 表行。次日开盘缺口只用于事后分组，不可用于 T 日候选信号。",
+    },
+  };
   const aRows = latestEventRows.filter(o => o.event.kind === "sealed" && o.event.limit);
   const aGroups = groupOutcomes(aRows, o => {
     const mins = timeMinutes(o.event.firstLimitTime);
@@ -348,6 +379,7 @@ async function main() {
       exclusions: { noPreviousClose: noPrev, stOrDelistedName: excludedSt, firstFiveListingDays: excludedIpo, invalidOhlc: excludedBadBar },
       eventCounts: { sealedTouch: sealedN, brokenTouch: brokenN, total: events.length },
       outcomeCoverage: { withNextDay: outcomes.length, missingNextBar: missingNext, missingNextDate },
+      eventAccounting,
       definitions: {
         limitPrice: "前收×(1+板块涨幅)，按0.01元四舍五入；主板10%，创业板/科创板20%，北交所30%；ST及上市前5个交易日剔除。日线前复权理论涨停价遇除权除息日可能偏差。",
         event: "触板=high≥理论涨停价-0.011；封板=LimitUp存在或close达到理论涨停价；炸板=触板且close低于理论涨停价。",
