@@ -16,3 +16,9 @@ data/trend-backtest/intraday-aggregate/
 # Local full-market daily-bar collection outputs
 data/daily-bars/
 data/daily-bars-smoke/
+
+# outputs of backtest presets/windows, tomorrow picks and perf benchmarks
+data/trend-backtest-*/
+data/trend-backtest-windows.md
+data/tomorrow-picks/
+data/perf/
