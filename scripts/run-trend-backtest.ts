@@ -2,7 +2,11 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { assertBacktestCoverage, loadTrendData, resolveParams, runTrendBacktest, runTrendBacktestOnData, trendStrategyDefaults, trendStrategyPresets, type TrendDataSet, type TrendPresetId, type TrendStrategyId, type TrendMetrics } from "../src/backtest/trendBacktest";
 import { correlateSeries, type CorrelationRow, type DailyPoint } from "../src/backtest/strategyCorrelation";
 
-// Usage: bun scripts/run-trend-backtest.ts [all|<STRATEGY_ID>] [--preset baseline|optimized] [--end YYYY-MM-DD] [--cap-fallback] [--no-correlation]
+// Usage: bun scripts/run-trend-backtest.ts [all|<STRATEGY_ID>] [--preset baseline|optimized] [--end YYYY-MM-DD] [--cap-fallback]
+//                                          [--set key=value ...] [--set STRATEGY.key=value ...] [--tag name] [--no-correlation]
+//   --set           override one parameter on top of the preset, e.g. --set capMin=30e8, --set capMin=0 (no floor),
+//                   --set A_BREAKOUT_60.regimeBreadthMin=0 (ablation). Unprefixed keys apply to every strategy that has them.
+//   --tag           suffix for the output folder so variants do not overwrite each other (required when --set is used)
 //   --end           run the standard 220-day window ending on that date (multi-regime validation over DailyBarAll's 5 years)
 //   --cap-fallback  estimate missing float caps by price-scaling the nearest known cap (needed for old windows; flagged in notes)
 const ids: TrendStrategyId[] = ["A_BREAKOUT_60", "B_LIMITUP_MIDCAP", "C_PULLBACK_MA10", "D_SIZE_RPS_ROTATION"];
@@ -14,7 +18,18 @@ const endIdx = argv.indexOf("--end");
 const endDate = endIdx >= 0 ? argv[endIdx + 1] : undefined;
 if (endDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(endDate)) throw new Error("--end expects YYYY-MM-DD");
 const capFallback = argv.includes("--cap-fallback");
-const valueIdx = new Set([presetIdx, endIdx].filter(i => i >= 0).map(i => i + 1));
+const tagIdx = argv.indexOf("--tag");
+const tag = tagIdx >= 0 ? argv[tagIdx + 1] : undefined;
+const setIdx = argv.flatMap((x, i) => (x === "--set" ? [i] : []));
+const sets = setIdx.map(i => {
+  const m = /^(?:([A-Z0-9_]+)\.)?([A-Za-z0-9_]+)=(.+)$/.exec(argv[i + 1] ?? "");
+  const v = m ? Number(m[3]) : NaN;
+  if (!m || !Number.isFinite(v)) throw new Error("--set expects key=number or STRATEGY.key=number, got " + argv[i + 1]);
+  return { strategy: m[1] as TrendStrategyId | undefined, key: m[2], value: v };
+});
+if (sets.length && !tag) throw new Error("--set changes results; add --tag <name> so the output does not overwrite another run");
+if (tag !== undefined && !/^[A-Za-z0-9_.-]+$/.test(tag)) throw new Error("--tag may only contain letters, digits, _ . -");
+const valueIdx = new Set([presetIdx, endIdx, tagIdx, ...setIdx].filter(i => i >= 0).map(i => i + 1));
 const arg = argv.filter((x, i) => !x.startsWith("--") && !valueIdx.has(i))[0] ?? "all";
 const selected = arg === "all" ? ids : ids.filter(x => x === arg);
 if (!selected.length) throw new Error("Usage: bun scripts/run-trend-backtest.ts all|A_BREAKOUT_60|B_LIMITUP_MIDCAP|C_PULLBACK_MA10|D_SIZE_RPS_ROTATION [--preset baseline|optimized]");
@@ -22,8 +37,16 @@ const withCorrelation = !argv.includes("--no-correlation");
 // Baseline keeps the historical output path; other presets get their own folder so both can be compared.
 // --end windows get their own folder too, e.g. data/trend-backtest-optimized-end2024-06-28.
 const windowSuffix = (endDate ? "-end" + endDate : "") + (capFallback ? "-capest" : "");
+const variantSuffix = tag ? "-" + tag : "";
 const baselineDir = "data/trend-backtest" + windowSuffix;
-const outDir = (preset === "baseline" ? "data/trend-backtest" : "data/trend-backtest-" + preset) + windowSuffix;
+const outDir = (preset === "baseline" ? "data/trend-backtest" : "data/trend-backtest-" + preset) + windowSuffix + variantSuffix;
+/** preset layer + --set overrides; unprefixed keys only apply where the strategy already has that parameter. */
+function overridesFor(strategy: TrendStrategyId): Record<string, number> {
+  const out: Record<string, number> = { ...(trendStrategyPresets[preset][strategy] ?? {}) };
+  const known = resolveParams(strategy, out);
+  for (const s of sets) if (s.strategy ? s.strategy === strategy : s.key in known) out[s.key] = s.value;
+  return out;
+}
 // Load the window once for all strategies (was once per strategy).
 let dataSet: TrendDataSet | null = null;
 // Historical windows may predate DailyStock caps by years, so the back-fill horizon is widened (≈5 years).
@@ -34,7 +57,7 @@ await mkdir(outDir, { recursive: true });
 const summary: Array<Record<string, unknown>> = [];
 for (const strategy of selected) {
   try {
-  const overrides = trendStrategyPresets[preset][strategy] ?? {};
+  const overrides = overridesFor(strategy);
   // B throws STRATEGY_NOT_IMPLEMENTED before touching the DB; others share one loaded window + the same coverage gate.
   const result = strategy === "B_LIMITUP_MIDCAP" ? await runTrendBacktest(strategy, overrides)
     : await getData().then(data => { assertBacktestCoverage(data.coverage); return runTrendBacktestOnData(data, strategy, overrides); });
@@ -52,7 +75,7 @@ for (const strategy of selected) {
     "- As of: " + result.asOf,
     "- Data versions: " + (result.fieldVersions.join(", ") || "unknown"),
     "- Status: " + result.metrics.status,
-    "- Preset: " + preset + " — params: " + JSON.stringify(resolveParams(strategy, trendStrategyPresets[preset][strategy] ?? {})),
+    "- Preset: " + preset + (sets.length ? " + --set " + sets.map(x => (x.strategy ? x.strategy + "." : "") + x.key + "=" + x.value).join(" ") : "") + " — params: " + JSON.stringify(resolveParams(strategy, overridesFor(strategy))),
     "- Window: " + result.metrics.startDate + " → " + result.metrics.endDate + (endDate ? " (--end " + endDate + ")" : " (latest)") + (capFallback ? " · caps estimated where missing (--cap-fallback)" : ""),
     "",
     "## Core metrics",
@@ -158,7 +181,7 @@ if (withCorrelation && curves.size) {
 // ---------- 与基线对比（仅非 baseline 预设，且 data/trend-backtest/summary.json 存在时） ----------
 type CmpRow = { strategy: string; metric: string; baseline: number | null; candidate: number | null; change: string; flag: string };
 let comparison: CmpRow[] | null = null;
-if (preset !== "baseline") {
+if (outDir !== baselineDir) {
   try {
     const base = JSON.parse(await readFile(baselineDir + "/summary.json", "utf8")) as { strategies: Array<{ strategy: string; metrics?: TrendMetrics }> };
     const keys: Array<[keyof TrendMetrics, boolean]> = [["annualizedReturnPct", true], ["maxDrawdownPct", true], ["calmar", true], ["sharpe", true], ["winRatePct", true], ["profitLossRatio", true], ["turnoverPct", false], ["tradeCount", false]];
@@ -173,7 +196,7 @@ if (preset !== "baseline") {
         comparison.push({ strategy: String(row.strategy), metric: String(k), baseline: bv, candidate: cv, change, flag: k === "calmar" && worse ? "Calmar 下降超 10%：必须解释或回退" : worse ? "变差" : "" });
       }
     }
-    await writeFile(outDir + "/compare-vs-baseline.md", ["# " + preset + " vs baseline", "", "| Strategy | Metric | Baseline | " + preset + " | Δ | Flag |", "|---|---|---:|---:|---:|---|",
+    await writeFile(outDir + "/compare-vs-baseline.md", ["# " + preset + variantSuffix + " vs baseline", "", "| Strategy | Metric | Baseline | " + preset + " | Δ | Flag |", "|---|---|---:|---:|---:|---|",
       ...comparison.map(r => `| ${r.strategy} | ${r.metric} | ${r.baseline ?? "N/A"} | ${r.candidate ?? "N/A"} | ${r.change} | ${r.flag} |`), ""].join("\n"), "utf8");
     console.log("comparison → " + outDir + "/compare-vs-baseline.md");
   } catch {
@@ -191,7 +214,9 @@ await writeFile(outDir + "/summary.json", JSON.stringify({
   defaults: trendStrategyDefaults,
   preset,
   window: { endDate: endDate ?? null, capFallback },
-  params: Object.fromEntries(selected.map(s => [s, resolveParams(s, trendStrategyPresets[preset][s] ?? {})])),
+  params: Object.fromEntries(selected.map(s => [s, resolveParams(s, overridesFor(s))])),
+  overrides: sets,
+  tag: tag ?? null,
   correlation,
   comparison,
 }, null, 2) + "\n", "utf8");
