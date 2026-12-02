@@ -55,6 +55,23 @@ interface SealStrengthBucketStat {
   maxDrawdownPct: number | null;
   worstNextLowPct: number | null;
   conclusion: string | null;
+  sampleOk?: boolean;
+  horizons?: HorizonStat[];
+}
+interface HorizonStat { days: number; n: number; avgReturnPct: number | null; winRate: number | null }
+function HorizonLine({ hs }: { hs?: HorizonStat[] }) {
+  if (!hs?.length) return null;
+  return (
+    <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[10px] text-dim">
+      <span>持有收益（相对T日收盘）</span>
+      {hs.map((h) => (
+        <span key={h.days}>
+          T+{h.days} <span className={signTone(h.avgReturnPct)}>{signedPct(h.avgReturnPct)}</span>
+          {h.winRate !== null && <> · 胜率 {(h.winRate * 100).toFixed(0)}%</>} · n={h.n}
+        </span>
+      ))}
+    </div>
+  );
 }
 interface SealStrengthBacktest {
   asOf: string;
@@ -76,6 +93,7 @@ interface SectorGroupMetrics {
   avgClosePremiumPct: number | null;
   avgMaxDrawdownPct: number | null;
   conclusionReady: boolean;
+  horizons?: HorizonStat[];
 }
 interface SectorFirstSealBundle {
   asOf: string;
@@ -328,14 +346,14 @@ export default function StrategyView() {
       <Card
         title="战法五 · 封单相对强度"
         icon={<Shield className="h-3.5 w-3.5 text-up" />}
-        note={"口径：T 日首板按当日封单额/流通市值等频分为 Q1–Q4，统计 T+1 高开率与收盘溢价；有效样本 " + data.sealStrength.validSampleCount + "，缺失 T+1 行情 " + data.sealStrength.missingNextBarCount + "。n<20 不写结论；Wilson 区间按交易日聚类，非个股高开率区间。"}
+        note={"口径：T 日首板封单额/流通市值，按此前 60 个交易日的滚动分位分为 Q1–Q4（参考池不足时回退当日等频），剔除一字板；行情优先全市场日线。有效样本 " + data.sealStrength.validSampleCount + "，缺失 T+1 行情 " + data.sealStrength.missingNextBarCount + "。n<30 或覆盖不足 20 个交易日不写结论；Wilson 区间按交易日聚类，非个股高开率区间。"}
       >
         <div className="space-y-2">
           {data.sealStrength.buckets.map((b) => (
             <div key={b.bucket} className="rounded border border-border bg-subtle p-2">
               <div className="flex items-center gap-2 text-[12px]">
                 <span className="w-44 shrink-0 font-medium">{b.bucket}</span>
-                <RateBar rate={b.highOpenRate ?? 0} tone={b.n >= 20 ? "up" : undefined} />
+                <RateBar rate={b.highOpenRate ?? 0} tone={(b.sampleOk ?? b.n >= 30) ? "up" : undefined} />
                 <span className="w-24 shrink-0 text-right tabular-nums text-dim">
                   高开 {pct(b.highOpenRate)} · {b.highOpenN}/{b.n}
                 </span>
@@ -347,8 +365,9 @@ export default function StrategyView() {
                 <span>净值最大回撤 {b.maxDrawdownPct === null ? "-" : b.maxDrawdownPct.toFixed(2) + "%"}</span>
                 <span>{ciRange(b.highOpenDayWilson)}</span>
               </div>
+              <HorizonLine hs={b.horizons} />
               {b.conclusion && <div className="mt-1 text-[10px] text-up">{b.conclusion}</div>}
-              {b.n < 20 && <div className="mt-1 text-[10px] text-dim">有效样本 n&lt;20，不作结论</div>}
+              {!(b.sampleOk ?? b.n >= 30) && <div className="mt-1 text-[10px] text-dim">样本不足（n&lt;30 或覆盖&lt;20 个交易日），不作结论</div>}
             </div>
           ))}
         </div>
@@ -376,7 +395,8 @@ export default function StrategyView() {
                 次日收盘溢价 <span className={signTone(m.avgClosePremiumPct)}>{signedPct(m.avgClosePremiumPct)}</span>
               </div>
               <div className="text-[10px] text-dim">开盘后最大回撤 {signedPct(m.avgMaxDrawdownPct)}</div>
-              {!m.conclusionReady && <div className="mt-1 text-[10px] text-dim">n&lt;20，不写结论</div>}
+              <HorizonLine hs={m.horizons} />
+              {!m.conclusionReady && <div className="mt-1 text-[10px] text-dim">样本不足（n&lt;30 或覆盖&lt;20 个交易日），不写结论</div>}
             </div>
           ))}
         </div>
