@@ -83,6 +83,7 @@ model DailyStock {
   fieldVersion String  @default("live-v1")
   @@unique([tradeDate, stockCode])
   @@index([stockCode])
+  @@index([stockCode, tradeDate])
 
 }
 
@@ -117,6 +118,7 @@ model LimitUp {
   themesNewsEnriched String?
   @@unique([tradeDate, stockCode])
   @@index([stockCode])
+  @@index([stockCode, tradeDate])
 }
 
 // 5. board_history 连板历史（自主保留可追溯的每日状态）
@@ -135,6 +137,7 @@ model BoardHistory {
   fieldVersion String  @default("live-v1")
   @@unique([tradeDate, stockCode])
   @@index([stockCode])
+  @@index([stockCode, tradeDate])
 
 }
 
