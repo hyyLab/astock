@@ -634,5 +634,32 @@ export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStr
   ]);
   const industries = new Map(basics.map((b) => [b.stockCode, b.industry]));
   const eventCandidates = buildLimitUpEventCandidates(data, limitRows, temperatureRows, industries);
-  return buildTomorrowPicks(data, { ...opts, preset, backtest, eventCandidates, calendar: cal.map((x) => String(x.d).slice(0, 10)), industries });
+  const result = buildTomorrowPicks(data, { ...opts, preset, backtest, eventCandidates, calendar: cal.map((x) => String(x.d).slice(0, 10)), industries });
+  // 事件候选继续遵守现有同题材/行业最多 2 只的限制；趋势 A/C/D 已占用的名额优先保留。
+  const themeMembers = new Map<string, string[]>();
+  for (const pick of result.picks) {
+    if (pick.watchOnly || !pick.preferred) continue;
+    const groups = pick.themes.length ? pick.themes : pick.industry ? [pick.industry] : [];
+    for (const group of groups) {
+      const members = themeMembers.get(group) ?? [];
+      members.push(pick.stockName);
+      themeMembers.set(group, members);
+    }
+  }
+  for (const candidate of result.eventCandidates) {
+    if (candidate.watchOnly) continue;
+    const groups = candidate.themes.length ? candidate.themes : candidate.industry ? [candidate.industry] : [];
+    const full = groups.find((group) => (themeMembers.get(group)?.length ?? 0) >= MAX_PICKS_PER_THEME);
+    if (full) {
+      candidate.watchOnly = true;
+      candidate.reasons.push("同题材/行业「" + full + "」已达到 " + MAX_PICKS_PER_THEME + " 只上限，转为观察");
+      continue;
+    }
+    for (const group of groups) {
+      const members = themeMembers.get(group) ?? [];
+      members.push(candidate.stockName);
+      themeMembers.set(group, members);
+    }
+  }
+  return result;
 }
