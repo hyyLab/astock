@@ -108,6 +108,25 @@ function EventCandidateCard({ c }: { c: TomorrowPicksResult["eventCandidates"][n
         <span>首封时间因子: {c.firstSealTimeScore ?? "缺失"}</span><span>ATR14: {c.atr14 === null ? "缺失" : f2(c.atr14)}</span>
         <span>σ: {c.sigma === null ? "缺失" : c.sigma.toFixed(4)}</span>
       </div>
+      {c.c2Plan && (
+        <div className="mt-1 rounded border border-border bg-subtle/30 px-2 py-1.5 text-[11px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-semibold">C2 低吸计划</span>
+            <span className={c.c2Plan.status === "READY" ? "text-up" : "text-warn"}>{c.c2Plan.status}</span>
+            {c.oneWordBoard && <span className="text-warn">一字板排除</span>}
+          </div>
+          {c.c2Plan.BL !== null && c.c2Plan.BU !== null ? (
+            <div className="mt-0.5 grid grid-cols-2 gap-x-3 md:grid-cols-4">
+              <span>低吸区间：{f2(c.c2Plan.BL)} – {f2(c.c2Plan.BU)}</span>
+              <span>预演入场：{f2(c.c2Plan.previewEntry)}</span>
+              <span>止损 S：{f2(c.c2Plan.previewStop)}</span>
+              <span>previewTarget：{c.c2Plan.previewTarget ? `${f2(c.c2Plan.previewTarget.lower)} – ${f2(c.c2Plan.previewTarget.upper)}` : "—"}</span>
+            </div>
+          ) : null}
+          <div className="mt-0.5 text-dim">previewTarget 仅展示；T+1 实际开盘价须落入区间并通过第二次止损距离检查。</div>
+          {c.c2Plan.skipReasons.map((reason,i)=><div key={i} className="text-warn">· {reason}</div>)}
+        </div>
+      )}
       <div className="mt-1 space-y-0.5 text-[11px] leading-relaxed text-fg2">{c.reasons.map((r,i)=><div key={i}>· {r}</div>)}</div>
     </div>
   );

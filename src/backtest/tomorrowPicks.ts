@@ -18,6 +18,7 @@
 import { readFile } from "node:fs/promises";
 import { db } from "@/lib/db";
 import { scoreSealQualityBatch, calculateWilderAtr14, deriveSigma, type SealRatioCoverage } from "./limitUpPlaybookC1";
+import { buildC2Plan, isOneWordLimitUp, type C2Plan } from "./limitUpPlaybookC2";
 import {
   breadthAvg, buildHistUntil, histOf, loadTrendData, resolveParams, trendStrategyDefinitions, weekKey,
   type StrategySignalContext, type TrendDataSet, type TrendFeature, type TrendPresetId, type TrendStrategyId,
@@ -88,6 +89,7 @@ export type LimitUpEventKind = "封板" | "炸板";
 export interface LimitUpEventCandidate {
   stockCode: string; stockName: string; eventDate: string; recencyDays: 0 | 1;
   eventKind: LimitUpEventKind; close: number; changePct: number; limitPrice: number;
+  previousClose: number; open: number; low: number; oneWordBoard: boolean; c2Plan: C2Plan | null;
   themes: string[]; industry: string | null; firstSealTime: string | null; openCount: number | null;
   amount: number | null; floatMarketCap: number | null; sealAmount: number | null;
   sealRatio: number | null; sealRatioSource: "direct" | "proxy" | "missing";
@@ -414,9 +416,14 @@ function buildLimitUpEventCandidates(
       q.skip?"C1 关键因子缺失，UNKNOWN/SKIP":`C1 ${q.grade}：${q.score}/${q.maxScore}`,
       x.sigma===null?"ATR14/σ 缺失":`Wilder ATR14 ${x.atr14!.toFixed(4)}；σ ${x.sigma.toFixed(4)}`,
     ];
+    const oneWordBoard = isOneWordLimitUp(x.bar.open,x.bar.low,x.previousClose,x.bar.limitRate);
+    const c2Plan = recencyDays===0 && x.sealed ? buildC2Plan({closeT:x.bar.close,lowT:x.bar.low,openT:x.bar.open,previousClose:x.previousClose,limitRate:x.bar.limitRate,sigma:x.sigma,atr14:x.atr14,grade:q.grade}) : null;
+    if(oneWordBoard) reasons.push("一字涨停：开盘价与最低价均等于理论涨停价（ε=0.001）");
+    if(c2Plan?.status==="SKIP") reasons.push(...c2Plan.skipReasons.map(reason=>"C2 SKIP："+reason));
     return {
       stockCode:x.bar.stockCode,stockName:x.meta?.stockName??x.bar.stockName,eventDate:x.eventDate,recencyDays,
       eventKind:x.sealed?"封板":"炸板",close:x.bar.close,changePct:(x.bar.close/x.previousClose-1)*100,limitPrice:x.limitPrice,
+      previousClose:x.previousClose,open:x.bar.open,low:x.bar.low,oneWordBoard,c2Plan,
       themes:x.themes,industry:x.industry,firstSealTime:x.meta?.firstLimitTime??null,openCount:x.meta?.openCount??null,
       amount:x.meta?.amount??null,floatMarketCap:x.meta?.floatMarketCap??null,
       sealAmount:x.meta&&"sealAmount" in x.meta?x.meta.sealAmount:null,sealRatio:q.sealRatio,sealRatioSource:q.sealRatioSource,
@@ -425,7 +432,7 @@ function buildLimitUpEventCandidates(
       atr14:x.atr14,sigma:x.sigma,volumeRatio:x.meta?.volumeRatio??null,
       isPromotion:!!(x.meta&&"isPromotion" in x.meta&&x.meta.isPromotion),
       isRebound:!!(x.meta&&"isRebound" in x.meta&&x.meta.isRebound),
-      watchOnly:recencyDays===1||q.skip,reasons,
+      watchOnly:recencyDays===1||q.skip||oneWordBoard||c2Plan?.status==="SKIP",reasons,
     };
   }).sort((a,b)=>b.eventDate.localeCompare(a.eventDate)||(b.c1Score??-1)-(a.c1Score??-1)||a.stockCode.localeCompare(b.stockCode));
   const coverage:LimitUpEventCoverage={...scored.coverage,candidateCount:raw.length,
