@@ -20,7 +20,8 @@
     "import:daily-bars": "bun scripts/import-daily-bars.ts",
     "backtest:trend": "bun scripts/run-trend-backtest.ts",
     "test:trend": "bun scripts/test-trend-synthetic.ts",
-    "picks:tomorrow": "bun scripts/tomorrow-picks.ts"
+    "picks:tomorrow": "bun scripts/tomorrow-picks.ts",
+    "perf:bench": "bun scripts/perf/bench-api.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",
