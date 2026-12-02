@@ -329,7 +329,8 @@ export async function getReviewBundle(dateInput?: string): Promise<ReviewBundle>
 
     // 双层题材：theme=主线题材（规则归组，跨行业） / industry=行业细分（东财 hybk）
     const themeRows = conceptRowsAll.filter((c) => c.kind === "theme");
-    const industryRows = conceptRowsAll.filter((c) => c.kind !== "theme");
+    // theme_universe = 全市场题材成分快照（B 回测用），不是行业统计行
+    const industryRows = conceptRowsAll.filter((c) => c.kind !== "theme" && c.kind !== "theme_universe");
 
     // 昨日核心指标（对比模块）：来自 prevDate 的市场汇总 / 情绪行 / 涨停明细
     const prevMarket = prevDate ? markets.find((m) => m.tradeDate === prevDate) ?? null : null;

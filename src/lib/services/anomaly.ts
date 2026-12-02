@@ -424,7 +424,7 @@ async function computeAnomalyEod(
 
   // ---------- 4. 板块效应 ----------
   const conceptRows = await db.dailyConcept.findMany({
-    where: { tradeDate },
+    where: { tradeDate, kind: { not: "theme_universe" } }, // 全市场题材成分快照不参与板块效应
     orderBy: [
       { limitUpCount: "desc" },
       { strengthScore: "desc" },

@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { loadThemeSnapshots, themeResolver } from "@/lib/collector/themeUniverse";
 
 export type TrendStrategyId = "A_BREAKOUT_60" | "B_LIMITUP_MIDCAP" | "C_PULLBACK_MA10" | "D_SIZE_RPS_ROTATION";
 type Params = Record<string, number>;
@@ -28,6 +29,8 @@ export interface TrendDataSet {
   barsByDate:Map<string,TrendFeature[]>; dates:string[]; marketByDate:Map<string,MarketDay>;
   themeByDate:Map<string,Map<string,number>>; stockThemes:Map<string,string[]>;
   coverage:CoverageDay[]; warmupDates:string[]; asOf:string; fieldVersions:string[];
+  /** Full-market theme membership snapshots (scripts/collect-theme-membership.ts) over the window dates. */
+  themeUniverse?:{days:number;approxDays:number;firstSnapshot:string|null;lastSnapshot:string|null};
 }
 export interface TrendTrade {
   strategy:TrendStrategyId; stockCode:string; stockName:string; signalDate:string; stage:string;
@@ -425,10 +428,16 @@ export async function loadTrendData(opts:LoadTrendOptions={}):Promise<TrendDataS
  for(const [d,rs] of barsAll){const m=market.get(d);if(m)m.breadthAboveMa20=rs.length?rs.filter(x=>x.close>x.ma20).length/rs.length:0;}
  const themes=new Map<string,Map<string,number>>();for(const x of limitUps){if(!set.has(x.tradeDate))continue;let ts:string[]=[];try{const parsed=x.themes?JSON.parse(x.themes):[];ts=Array.isArray(parsed)?parsed.filter((t):t is string=>typeof t==="string"):[];}catch{}const a=themes.get(x.tradeDate)||new Map<string,number>();for(const t of ts)a.set(t,(a.get(t)||0)+1);themes.set(x.tradeDate,a);}
  for(const x of concepts){if(!set.has(x.tradeDate))continue;const a=themes.get(x.tradeDate)||new Map<string,number>();if(!a.has(x.conceptName))a.set(x.conceptName,x.limitUpCount);themes.set(x.tradeDate,a);let members:Array<{code?:string;stockCode?:string}>=[];try{const parsed=x.members?JSON.parse(x.members):[];members=Array.isArray(parsed)?parsed.filter((m):m is {code?:string;stockCode?:string}=>!!m&&typeof m==="object"):[];}catch{}for(const member of members){const code=member.code||member.stockCode;if(!code)continue;const k=key(x.tradeDate,code),tags=stockThemes.get(k)||[];if(!tags.includes(x.conceptName))tags.push(x.conceptName);stockThemes.set(k,tags);}}
+ // Full-market theme membership (B): as-of the latest snapshot ≤ day, merged into stockThemes for every stock with a bar.
+ const snapshots=await loadThemeSnapshots(toDate),resolver=themeResolver(snapshots),approxDates=new Set(snapshots.filter(x=>x.approx).map(x=>x.date));
+ let universeDays=0,approxDays=0;const windowSet=new Set(cal.slice(-220));
+ for(const d of cal){const byCode=resolver.themesByCode(d);if(!byCode)continue;if(windowSet.has(d)){universeDays++;if(approxDates.has(resolver.snapshotFor(d)!))approxDays++;}
+  for(const r of barsAll.get(d)||[]){const ts=byCode.get(r.stockCode);if(!ts?.length)continue;const k=key(d,r.stockCode),old=stockThemes.get(k);stockThemes.set(k,old?[...new Set([...old,...ts])]:ts);}}
  const coverage:CoverageDay[]=cal.map(d=>{const rs=barsAll.get(d)||[],cap=rs.filter(x=>x.floatMarketCap!==null&&Number.isFinite(x.floatMarketCap)&&x.floatMarketCap>0).length,theme=rs.filter(x=>(stockThemes.get(key(d,x.stockCode))||[]).length>0).length,act=activeOn(d),barCoverage=act?rs.length/act:0,capCoverage=act?cap/act:0;
   return{tradeDate:d,activeStocks:act,barStocks:rs.length,capStocks:cap,themeStocks:theme,stageAvailable:!!sent.get(d)?.sentimentStage,barCoverage,capCoverage,dataGap:barCoverage<.9||capCoverage<.9};});
  const warmupDates=cal.slice(-300,-220),dates=cal.slice(-220),dateSet=new Set(dates);
- return{barsByDate:barsAll,dates,warmupDates,marketByDate:market,themeByDate:themes,stockThemes,coverage:coverage.filter(x=>dateSet.has(x.tradeDate)),asOf:dates[dates.length-1]||"",fieldVersions:[...new Set(dailyStocks.map(x=>(x as any).fieldVersion).filter(Boolean))]};
+ return{barsByDate:barsAll,dates,warmupDates,marketByDate:market,themeByDate:themes,stockThemes,coverage:coverage.filter(x=>dateSet.has(x.tradeDate)),asOf:dates[dates.length-1]||"",fieldVersions:[...new Set(dailyStocks.map(x=>(x as any).fieldVersion).filter(Boolean))],
+  themeUniverse:{days:universeDays,approxDays,firstSnapshot:snapshots[0]?.date??null,lastSnapshot:snapshots[snapshots.length-1]?.date??null}};
 }
 export function assertBacktestCoverage(coverage:CoverageDay[]){
  const active=coverage.reduce((n,x)=>n+x.activeStocks,0),bars=coverage.reduce((n,x)=>n+x.barStocks,0),caps=coverage.reduce((n,x)=>n+x.capStocks,0);
@@ -438,11 +447,18 @@ export function assertBacktestCoverage(coverage:CoverageDay[]){
   throw new Error(`趋势回测已阻断：当前库不可产出收益结论。全窗口加权覆盖率不足90%（日线 ${(barRate*100).toFixed(1)}%，市值 ${(capRate*100).toFixed(1)}%；dataGap ${gaps.length}/${coverage.length}日）。该阻断/零交易不得解释为策略表现；当前代码库没有可用的历史全市场流通市值数据源，需先补齐可信历史市值后再评估。示例：${sample||"无可用覆盖记录"}`);
  }
 }
+/**
+ * Strategy-specific data gates. B excludes limit-up stocks, so it needs full-market theme membership
+ * (DailyConcept kind=theme_universe, written by scripts/collect-theme-membership.ts) on ≥90% of window days.
+ * The message keeps the STRATEGY_NOT_IMPLEMENTED token so CLI status classification is unchanged.
+ */
+export function assertStrategyData(data:TrendDataSet,strategy:TrendStrategyId){
+ if(strategy!=="B_LIMITUP_MIDCAP")return;
+ const u=data.themeUniverse,need=Math.ceil(data.dates.length*.9);
+ if(!u||u.days<need)throw new Error(`STRATEGY_NOT_IMPLEMENTED: B_LIMITUP_MIDCAP needs full-market theme membership on ≥90% of window days (have ${u?.days??0}/${data.dates.length}; first snapshot ${u?.firstSnapshot??"none"}). Run: bun scripts/collect-theme-membership.ts [--backfill-since <window start>]. Do not interpret zero candidates/trades as no signal.`);
+}
 export async function runTrendBacktest(strategy:TrendStrategyId,overrides:Partial<Params>={},config:Partial<TrendConfig>={}):Promise<TrendBacktestResult>{
- // N1 safeguard: persisted theme membership currently derives only from that day's limit-up roster.
- // B excludes limit-up stocks, so its candidate universe is undefined without historical full-market membership snapshots.
- if(strategy==="B_LIMITUP_MIDCAP")throw new Error("STRATEGY_NOT_IMPLEMENTED: B_LIMITUP_MIDCAP requires date-keyed theme membership for non-limit-up stocks; current LimitUp.themes and DailyConcept.members cover limit-up stocks only. Do not interpret zero candidates/trades as no signal.");
- const data=await loadTrendData();assertBacktestCoverage(data.coverage);
+ const data=await loadTrendData();assertBacktestCoverage(data.coverage);assertStrategyData(data,strategy);
  return runTrendBacktestOnData(data,strategy,overrides,config);
 }
 /** Pure (DB-free) entry point: same computation as runTrendBacktest on an already-loaded data set. */
@@ -472,6 +488,7 @@ export function runTrendBacktestOnData(data:TrendDataSet,strategy:TrendStrategyI
   "有效交易日不足60或交易笔数不足20时，年化/MDD/Calmar标记数据不足。",
   "D为周频整组调仓，其余日频；待退出仓位在停牌/缺少日线时继续持有，复牌后仅在开盘可卖时按开盘价退出；不会按停牌前收盘价伪造成交。此类仓位在实际可卖出前持续占用一个组合仓位并计入5仓上限，可能长期阻挡新信号；不设置虚构的超时成交或自动释放仓位。样本期末仍未成交的仓位单独标记为最近可用收盘估值。",
   "当前StockBasic.status为当前状态而非历史状态，无法恢复历史退市股，存在幸存者偏差；报告不得将样本称为无幸存者偏差。",
+  ...(strategy==="B_LIMITUP_MIDCAP"&&data.themeUniverse?[`B的非涨停股题材归属取自全市场题材快照（规则 matchThemes(名称,行业)，与 LimitUp.themes 同口径）：窗口内 ${data.themeUniverse.days} 日有快照，其中 ${data.themeUniverse.approxDays} 日用的是近似历史快照（今天的名称/行业/规则代表过去，存在前视偏差）。`]:[]),
   "Sharpe使用与净值曲线完全相同的全部交易日收益（包括dataGap日的持仓盯市变化）；有效交易日门槛仍只统计非dataGap日。",
  ]};
 }

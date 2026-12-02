@@ -1,5 +1,5 @@
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { assertBacktestCoverage, loadTrendData, resolveParams, runTrendBacktest, runTrendBacktestOnData, trendStrategyDefaults, trendStrategyPresets, type TrendDataSet, type TrendPresetId, type TrendStrategyId, type TrendMetrics } from "../src/backtest/trendBacktest";
+import { assertBacktestCoverage, assertStrategyData, loadTrendData, resolveParams, runTrendBacktestOnData, trendStrategyDefaults, trendStrategyPresets, type TrendDataSet, type TrendPresetId, type TrendStrategyId, type TrendMetrics } from "../src/backtest/trendBacktest";
 import { correlateSeries, type CorrelationRow, type DailyPoint } from "../src/backtest/strategyCorrelation";
 
 // Usage: bun scripts/run-trend-backtest.ts [all|<STRATEGY_ID>] [--preset baseline|optimized] [--end YYYY-MM-DD] [--cap-fallback]
@@ -58,9 +58,8 @@ const summary: Array<Record<string, unknown>> = [];
 for (const strategy of selected) {
   try {
   const overrides = overridesFor(strategy);
-  // B throws STRATEGY_NOT_IMPLEMENTED before touching the DB; others share one loaded window + the same coverage gate.
-  const result = strategy === "B_LIMITUP_MIDCAP" ? await runTrendBacktest(strategy, overrides)
-    : await getData().then(data => { assertBacktestCoverage(data.coverage); return runTrendBacktestOnData(data, strategy, overrides); });
+  // All strategies share one loaded window + the same coverage gate; B additionally needs theme-membership snapshots.
+  const result = await getData().then(data => { assertBacktestCoverage(data.coverage); assertStrategyData(data, strategy); return runTrendBacktestOnData(data, strategy, overrides); });
   curves.set(strategy, result.equityCurve.map(x => ({ tradeDate: x.tradeDate, ret: x.dailyReturn })));
   const jsonPath = outDir + "/" + strategy + ".json";
   await writeFile(jsonPath, JSON.stringify(result, null, 2) + "\n", "utf8");
