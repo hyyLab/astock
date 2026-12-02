@@ -1,4 +1,4 @@
-# 任务书：优化 astock 策略算法（趋势 A/C/D + 短线打板战法）
+﻿# 任务书：优化 astock 策略算法（趋势 A/C/D + 短线打板战法）
 
 > 仓库：github.com/hyyLab/astock
 > **工作分支：`feat/strategy-optimization`（已由主控开好，从最新 main 拉出，直接在这个分支上干，不要动 main）**
@@ -85,6 +85,8 @@ bun run backtest:trend all
 
 ## 顺手做：数据库 / 接口性能优化
 
+> 注意：你（Claude）没有本地数据库、无法运行项目，本节全部工作只基于代码阅读完成；需要实测的部分给出脚本和步骤，由我们本地执行后把结果发给你。
+
 背景：网站之前打开很慢，根因是策略接口对 DailyStock 做全表扫描。我们已经改了一部分（src/lib/services/dailyStockPairs.ts 提供了 loadDailyStockByPairs，按精确 (tradeDate, stockCode) 查；sealStrength 和 sectorFirstSeal 都已接入，见最近几个 perf commit），但没系统排查过。
 
 请顺手做：
@@ -92,6 +94,8 @@ bun run backtest:trend all
 1. 全面排查全表扫描：grep 所有 findMany 没带 where 或带宽 where 的 Prisma 调用，重点看 DailyStock、DailyBarAll、LimitUp、BoardHistory 这几张大表，能改精确查询的都改掉
 2. 索引检查：确认 DailyStock(tradeDate, stockCode)、DailyBarAll(tradeDate, stockCode)、LimitUp(tradeDate) 等高频查询列有没有复合索引，没有就写 Prisma migration 加上（这是唯一允许动 schema 的地方，仅限加索引）
 3. 接口缓存：getStrategyBundle 已有共享读+缓存，检查缓存失效逻辑对不对，别把旧数据缓存住
-4. 量化验证：优化前后各测一次 /api/strategies 的响应时间（本地 dev 起服务，curl 计时），给出前后对比数字
+4. 量化验证：你这边没有本地数据库、跑不了服务，所以请把测速方法写成可执行的脚本/步骤（本地 dev 起服务 + curl 计时 /api/strategies），由我们本地跑，把前后对比数字发给你
 
 约束：只加索引、改查询，不改任何业务逻辑和返回格式。
+
+
