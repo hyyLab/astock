@@ -80,3 +80,18 @@ bun run backtest:trend all
 
 ### 题材首封 vs 跟风（现状）
 - 题材内最早涨停（首封）vs 后续涨停（跟风），分组统计后续收益，验证「首封吃肉、跟风喝汤」假设
+
+---
+
+## 顺手做：数据库 / 接口性能优化
+
+背景：网站之前打开很慢，根因是策略接口对 DailyStock 做全表扫描。我们已经改了一部分（src/lib/services/dailyStockPairs.ts 提供了 loadDailyStockByPairs，按精确 (tradeDate, stockCode) 查；sealStrength 和 sectorFirstSeal 都已接入，见最近几个 perf commit），但没系统排查过。
+
+请顺手做：
+
+1. 全面排查全表扫描：grep 所有 findMany 没带 where 或带宽 where 的 Prisma 调用，重点看 DailyStock、DailyBarAll、LimitUp、BoardHistory 这几张大表，能改精确查询的都改掉
+2. 索引检查：确认 DailyStock(tradeDate, stockCode)、DailyBarAll(tradeDate, stockCode)、LimitUp(tradeDate) 等高频查询列有没有复合索引，没有就写 Prisma migration 加上（这是唯一允许动 schema 的地方，仅限加索引）
+3. 接口缓存：getStrategyBundle 已有共享读+缓存，检查缓存失效逻辑对不对，别把旧数据缓存住
+4. 量化验证：优化前后各测一次 /api/strategies 的响应时间（本地 dev 起服务，curl 计时），给出前后对比数字
+
+约束：只加索引、改查询，不改任何业务逻辑和返回格式。
