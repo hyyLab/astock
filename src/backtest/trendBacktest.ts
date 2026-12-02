@@ -112,6 +112,8 @@ export const trendStrategyPresets:Record<TrendPresetId,Partial<Record<TrendStrat
   optimized:{
     A_BREAKOUT_60:{useAbsVr:1,vrQuantile:.8,rpsMin:.8,closePosMin:.6,regimeBreadthMin:.45,maxOpenGap:.03,atrStopMult:1.5,stopMin:.03,stopMax:.07,trailAtrMult:3},
     // C: confirmVolMin / useBreakPrevHigh are available but left off — stacking them starves C of trades.
+    // CANDIDATES pending the 5-year multi-window check (possible fit to the 2026 bear window):
+    //   C.maxHoldingDays 20→30 and D.tierGap 3pp→2.5pp. Do not promote them on the 220-day result alone.
     C_PULLBACK_MA10:{rpsMin:.7,regimeBreadthMin:.45,maxOpenGap:.03,useHoldMa60:1,ddAtrMult:3,ddMax:.10,maxHoldingDays:30},
     D_SIZE_RPS_ROTATION:{tierGap:.025},
   },
