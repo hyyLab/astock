@@ -18,6 +18,15 @@ export function picksToMarkdown(res: TomorrowPicksResult): string {
     "| 战法 | 入选 | 说明 | 回测参考 |", "|---|---:|---|---|",
     ...res.summary.map((s) => `| ${s.strategyName} | ${s.count} | ${s.note} | ${s.backtest ?? "—"} |`), "",
   ];
+  if (res.eventCandidates.length) {
+    lines.push("## 涨停/触板事件补充候选", "", "| 股票 | 事件日 | 类型 | 评分 | 量比 | T+1执行层 | 状态 |", "|---|---|---|---:|---:|---|---|");
+    for (const c of res.eventCandidates) {
+      lines.push(`| ${c.stockName}（${c.stockCode}） | ${c.eventDate} | ${c.eventKind} | ${c.score.toFixed(1)} | ${c.volumeRatio === null ? "—" : c.volumeRatio.toFixed(2)} | ${c.executionTier} | ${c.watchOnly ? "观察" : "候选"} |`);
+      lines.push(`  - 评分构成：${Object.entries(c.scoreBreakdown).map(([k, v]) => k + " " + v).join(" / ")}；情绪调整 ${c.sentimentAdjustment} 分`);
+      for (const reason of c.reasons) lines.push("  - " + reason);
+    }
+    lines.push("", "事件候选评分是透明分档规则；T+1开盘缺口只在事件次日执行层显示，不进入事件日评分。", "");
+  }
   for (const p of res.picks) {
     lines.push(`## ${p.stockName}（${p.stockCode}）· ${p.strategyName} #${p.rank}${p.watchOnly ? " · 仅观察" : ""}`, "",
       `收盘 ${p.close.toFixed(2)}（${p.changePct >= 0 ? "+" : ""}${p.changePct.toFixed(2)}%）· 涨停价 ${p.limitUpPrice} · MA5/10/20 ${p.ma5}/${p.ma10}/${p.ma20} · ATR ${p.atrPct.toFixed(1)}% · 建议单票 ${p.positionPct}%`, "",
