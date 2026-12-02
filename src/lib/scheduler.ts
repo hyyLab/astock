@@ -19,7 +19,7 @@
 // ============================================================
 
 import { db } from "@/lib/db";
-import { cacheClearPrefix } from "@/lib/cache";
+import { clearDataCaches } from "@/lib/cache";
 import { refreshNewsNow } from "@/lib/services/news";
 import { runCollection } from "@/lib/collector/collect";
 import { runIntradayPoll, pruneIntraday } from "@/lib/collector/intradayPoll";
@@ -92,12 +92,7 @@ async function runCollectJob(reason: string): Promise<void> {
   st.lastRunAt = new Date().toISOString();
   try {
     const s = await runCollection({ backfillDays: 10 });
-    cacheClearPrefix("review:");
-    cacheClearPrefix("stock:");
-    cacheClearPrefix("news:");
-    cacheClearPrefix("anomaly:");
-    cacheClearPrefix("volume-hold:");
-    cacheClearPrefix("intraday:");
+    clearDataCaches();
     // 盘中采样表只留最近 3 个交易日（事件留 30 天），随每日采集滚动清理
     await pruneIntraday(3);
     st.lastOk = true;

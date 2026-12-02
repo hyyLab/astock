@@ -48,3 +48,14 @@ export async function cachedTtl<T>(key: string, ttlMs: number, loader: () => Pro
 export function cacheClearPrefix(prefix: string): void {
   for (const k of store.keys()) if (k.startsWith(prefix)) store.delete(k);
 }
+
+/**
+ * Every cache prefix whose content derives from collected market data. Both collection entry points
+ * (scheduler + /api/admin/collect) clear all of them, so a manual collection no longer leaves
+ * anomaly / volume-hold / strategies / briefing results stale until their TTL runs out.
+ */
+export const DATA_CACHE_PREFIXES = ["review:", "stock:", "news:", "anomaly:", "volume-hold:", "intraday:", "strategies:", "briefing:", "picks:"] as const;
+
+export function clearDataCaches(): void {
+  for (const p of DATA_CACHE_PREFIXES) cacheClearPrefix(p);
+}

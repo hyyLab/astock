@@ -1,6 +1,6 @@
 import { NextResponse, NextRequest } from "next/server";
 import { runCollection } from "@/lib/collector/collect";
-import { cacheClearPrefix } from "@/lib/cache";
+import { clearDataCaches } from "@/lib/cache";
 
 export const dynamic = "force-dynamic";
 export const maxDuration = 300;
@@ -13,8 +13,7 @@ async function handle(req: { nextUrl?: URL }) {
   try {
     const days = Number(req.nextUrl?.searchParams.get("days") ?? 10) || 10;
     const summary = await runCollection({ backfillDays: Math.min(Math.max(days, 1), 30) });
-    cacheClearPrefix("review:");
-    cacheClearPrefix("stock:");
+    clearDataCaches(); // same invalidation set as the scheduler
     return NextResponse.json({ ok: true, summary });
   } catch (e) {
     return NextResponse.json({ ok: false, error: (e as Error).message }, { status: 500 });

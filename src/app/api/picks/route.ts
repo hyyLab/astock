@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { db as prisma } from "@/lib/db";
 import { cachedTtl } from "@/lib/cache";
+import { collectVersion } from "@/lib/dataVersion";
 import { getTomorrowPicks } from "@/backtest/tomorrowPicks";
 import type { TrendPresetId } from "@/backtest/trendBacktest";
 
@@ -15,8 +16,11 @@ export async function GET(req: Request) {
   try {
     const presetParam = new URL(req.url).searchParams.get("preset");
     const preset: TrendPresetId = presetParam === "baseline" ? "baseline" : "optimized";
-    const latest = await prisma.$queryRawUnsafe<Array<{ d: string | null }>>('SELECT MAX("tradeDate") AS d FROM "DailyBarAll"');
-    const key = `picks:v1:${preset}:${latest[0]?.d ?? ""}`;
+    const [latest, version] = await Promise.all([
+      prisma.$queryRawUnsafe<Array<{ d: string | null }>>('SELECT MAX("tradeDate") AS d FROM "DailyBarAll"'),
+      collectVersion(),
+    ]);
+    const key = `picks:v1:${preset}:${latest[0]?.d ?? ""}:${version}`;
     let pending = inFlight.get(key);
     if (!pending) {
       pending = cachedTtl(key, PICKS_TTL_MS, () => getTomorrowPicks({ preset, maxPerStrategy: 5 }));

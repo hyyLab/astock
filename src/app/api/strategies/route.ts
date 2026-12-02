@@ -1,6 +1,7 @@
 import { getStrategyBundle } from "@/lib/services/strategies";
 import { db as prisma } from "@/lib/db";
 import { cachedTtl } from "@/lib/cache";
+import { collectVersion } from "@/lib/dataVersion";
 import { assembleBayesStrategyViewData } from "@/lib/bayes/assemble";
 import type { WinRateBucket } from "@/lib/bayes/empirical-prior";
 import { buildJointReturnDraws, type StrategySpec } from "@/lib/bayes/joint-returns";
@@ -105,7 +106,9 @@ function buildBayesPipeline(bundle: Awaited<ReturnType<typeof getStrategyBundle>
   };
 }
 
-const STRATEGY_CACHE_TTL_MS = 60_000;
+// The key carries asOf + collect version, so new or re-collected data always misses the cache;
+// the TTL only bounds edits made outside the collector (e.g. manual theme re-tagging scripts).
+const STRATEGY_CACHE_TTL_MS = 5 * 60_000;
 const inFlight = new Map<string, ReturnType<typeof buildStrategyResponse>>();
 
 async function buildStrategyResponse() {
@@ -117,10 +120,14 @@ async function buildStrategyResponse() {
 export async function GET() {
   try {
     const asOfStartedAt = Date.now();
-    const latest = await prisma.boardHistory.findFirst({ orderBy: { tradeDate: "desc" }, select: { tradeDate: true } });
+    const [latest, version] = await Promise.all([
+      prisma.boardHistory.findFirst({ orderBy: { tradeDate: "desc" }, select: { tradeDate: true } }),
+      collectVersion(),
+    ]);
     const asOf = latest?.tradeDate ?? "";
     console.info("[strategies] asOf SQL", { elapsedMs: Date.now() - asOfStartedAt, returnedRows: latest ? 1 : 0, asOf });
-    const key = "strategies:v1:" + asOf;
+    // v1 keyed on asOf only: a same-day re-collection (17:35 rerun, 10-day backfill) kept old numbers for the TTL.
+    const key = "strategies:v2:" + asOf + ":" + version;
     let pending = inFlight.get(key);
     if (!pending) {
       pending = cachedTtl(key, STRATEGY_CACHE_TTL_MS, buildStrategyResponse);
