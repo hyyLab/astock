@@ -82,6 +82,37 @@ export interface TomorrowPick {
   watchReason: string | null;
 }
 
+export type LimitUpEventKind = "封板" | "炸板";
+export interface LimitUpEventCandidate {
+  stockCode: string;
+  stockName: string;
+  eventDate: string;
+  recencyDays: 0 | 1;
+  eventKind: LimitUpEventKind;
+  close: number;
+  changePct: number;
+  limitPrice: number;
+  themes: string[];
+  industry: string | null;
+  firstLimitTime: string | null;
+  openCount: number | null;
+  volumeRatio: number | null;
+  volumeRatioSource: "LimitUp" | "DailyBarAll-derived" | "missing";
+  isPromotion: boolean;
+  isRebound: boolean;
+  sealStrengthPct: number | null;
+  score: number;
+  scoreAdjustment: number;
+  scoreBreakdown: Record<string, number>;
+  sentimentTemperature: number | null;
+  sentimentAdjustment: number;
+  /** T-1 事件的 T+1 开盘缺口；仅执行层信息，不参与 T 日信号评分。 */
+  executionGapPct: number | null;
+  executionTier: string;
+  watchOnly: boolean;
+  reasons: string[];
+}
+ 
 export interface TomorrowPicksResult {
   asOf: string;
   nextTradeDate: string;
@@ -99,6 +130,8 @@ export interface TomorrowPicksResult {
     advice: string[];
   };
   picks: TomorrowPick[];
+  /** 涨停/触板事件补充来源；与趋势 A/C/D 同屏展示，不改变趋势战法信号。 */
+  eventCandidates: LimitUpEventCandidate[];
   summary: Array<{ strategy: TrendStrategyId; strategyName: string; count: number; note: string; backtest: string | null }>;
   notes: string[];
 }
@@ -329,6 +362,141 @@ function preferredOf(strategy: TrendStrategyId, plans: BuyPlan[], g: Geometry, w
   return order.find(ok) ?? null;
 }
 
+
+// --- 涨停事件补充候选：独立于趋势 A/C/D 的 select()，只作为同一 picks 页面/报告的补充来源。 ---
+type LimitUpMetaRow = {
+  tradeDate: string; stockCode: string; stockName: string; firstLimitTime: string | null;
+  openCount: number; sealAmount: number | null; floatMarketCap: number | null;
+  volumeRatio: number | null; boardCount: number; isPromotion: boolean; isRebound: boolean;
+  themes: string | null; industry: string | null;
+};
+type SentimentTemperatureRow = { tradeDate: string; sentimentTemperature: number };
+const parseThemeList = (raw: string | null | undefined): string[] => {
+  if (!raw) return [];
+  try {
+    const value: unknown = JSON.parse(raw);
+    return Array.isArray(value) ? value.filter((x): x is string => typeof x === "string" && !!x.trim()) : [];
+  } catch { return []; }
+};
+const timeToMinutes = (raw: string | null) => {
+  const m = raw?.match(/^(\\d{1,2}):(\\d{2})/);
+  return m ? Number(m[1]) * 60 + Number(m[2]) : null;
+};
+function buildLimitUpEventCandidates(
+  data: TrendDataSet,
+  limitRows: LimitUpMetaRow[],
+  temperatureRows: SentimentTemperatureRow[],
+  industries: Map<string, string | null>,
+): LimitUpEventCandidate[] {
+  const latestIndex = latestCompleteIndex(data);
+  if (latestIndex < 1) return [];
+  const currentDate = data.dates[latestIndex], previousDate = data.dates[latestIndex - 1];
+  const targetDates = [currentDate, previousDate];
+  const limitMap = new Map(limitRows.map((x) => [x.tradeDate.slice(0, 10) + "|" + x.stockCode, x]));
+  const temperatureMap = new Map(temperatureRows.map((x) => [x.tradeDate.slice(0, 10), Number(x.sentimentTemperature)]));
+  const earliestByGroup = new Map<string, number>();
+  for (const row of limitRows) {
+    const mins = timeToMinutes(row.firstLimitTime);
+    if (mins === null) continue;
+    const themes = parseThemeList(row.themes);
+    const group = themes[0] ?? row.industry ?? industries.get(row.stockCode) ?? null;
+    if (!group) continue;
+    const k = row.tradeDate.slice(0, 10) + "|" + group;
+    earliestByGroup.set(k, Math.min(earliestByGroup.get(k) ?? Infinity, mins));
+  }
+  const candidates: LimitUpEventCandidate[] = [];
+  for (const eventDate of targetDates) {
+    const dayIndex = data.dates.indexOf(eventDate);
+    const history = buildHistUntil(data, dayIndex);
+    const bars = data.barsByDate.get(eventDate) ?? [];
+    const nextBars = data.barsByDate.get(currentDate) ?? [];
+    const nextByCode = new Map(nextBars.map((x) => [x.stockCode, x]));
+    for (const bar of bars) {
+      if (bar.isSt || bar.tradingAge < 5) continue;
+      const prior = histOf(history, bar.stockCode);
+      const previous = prior[prior.length - 1];
+      if (!previous || previous.close <= 0) continue;
+      const theoreticalLimit = r2(previous.close * (1 + bar.limitRate));
+      const touched = bar.high >= theoreticalLimit - 0.011;
+      const meta = limitMap.get(eventDate + "|" + bar.stockCode);
+      if (!touched && !meta) continue;
+      const sealed = !!meta || bar.close >= theoreticalLimit - 0.011;
+      const eventKind: LimitUpEventKind = sealed ? "封板" : "炸板";
+      const themes = meta ? parseThemeList(meta.themes) : (data.stockThemes.get(eventDate + "|" + bar.stockCode) ?? []);
+      const industry = meta?.industry ?? industries.get(bar.stockCode) ?? null;
+      const group = themes[0] ?? industry;
+      const ratioFromMeta = meta?.volumeRatio;
+      const priorVolumes = prior.slice(-20).map((x) => x.volume).filter((x) => Number.isFinite(x) && x > 0);
+      const derivedRatio = priorVolumes.length >= 10
+        ? bar.volume / (priorVolumes.reduce((a, b) => a + b, 0) / priorVolumes.length)
+        : null;
+      const volumeRatio = ratioFromMeta !== null && ratioFromMeta !== undefined
+        ? Number(ratioFromMeta) : derivedRatio;
+      const volumeRatioSource: LimitUpEventCandidate["volumeRatioSource"] =
+        ratioFromMeta !== null && ratioFromMeta !== undefined ? "LimitUp" : derivedRatio !== null ? "DailyBarAll-derived" : "missing";
+      const sealStrengthPct = meta?.sealAmount != null && meta.floatMarketCap != null && meta.floatMarketCap > 0
+        ? meta.sealAmount / meta.floatMarketCap * 100 : null;
+      const recencyDays = eventDate === currentDate ? 0 : 1;
+      const recencyScore = recencyDays === 0 ? 20 : 10;
+      const eventTypeScore = eventKind === "封板" ? 15 : 5;
+      const volumeScore = volumeRatio === null ? 7.5 : volumeRatio >= 2 ? 15 : volumeRatio >= 1.5 ? 12 : volumeRatio >= 1 ? 9 : 5;
+      const openCountScore = eventKind === "炸板" || !meta ? 5 : meta.openCount === 0 ? 6 : meta.openCount <= 2 ? 10 : 8;
+      const themeScore = themes.length ? 10 : 5;
+      const firstTime = meta?.firstLimitTime ?? null;
+      const firstMinutes = timeToMinutes(firstTime);
+      const earliest = group ? earliestByGroup.get(eventDate + "|" + group) : undefined;
+      const sectorFirstScore = firstMinutes === null || earliest === undefined ? 2.5 : firstMinutes === earliest ? 5 : 2;
+      const promotionScore = meta?.isPromotion ? 10 : 5;
+      const reboundScore = meta?.isRebound ? 10 : 5;
+      const sealStrengthScore = sealStrengthPct === null ? 2.5
+        : sealStrengthPct < 0.5 ? 5 : sealStrengthPct < 2 ? 4 : sealStrengthPct < 5 ? 3 : 1;
+      const rawScore = recencyScore + eventTypeScore + volumeScore + openCountScore + themeScore
+        + sectorFirstScore + promotionScore + reboundScore + sealStrengthScore;
+      const temperature = temperatureMap.has(eventDate) ? temperatureMap.get(eventDate)! : null;
+      // 情绪闸门是软约束：<20 扣分但不封杀；缺失按中性处理。
+      const sentimentAdjustment = temperature === null ? 0 : temperature < 20 ? -10 : temperature < 40 ? -5 : 0;
+      const scoreAdjustment = sentimentAdjustment;
+      const executionGapPct = recencyDays === 1
+        ? ((nextByCode.get(bar.stockCode)?.open ?? NaN) / bar.close - 1)
+        : NaN;
+      const gap = Number.isFinite(executionGapPct) ? executionGapPct : null;
+      let executionTier = recencyDays === 0 ? "待T+1开盘确认；当前无次日缺口数据" : "缺少T+1开盘价";
+      if (gap !== null) {
+        executionTier = gap <= -0.05 ? "大幅低开≤-5%：高风险观察，不列普通低吸"
+          : gap < -0.02 ? "低开-5%至-2%：观察，等待企稳"
+          : gap < 0 ? "低开-2%至0：低吸观察，必须确认止跌"
+          : gap < 0.02 ? "平开至+2%：普通执行候选"
+          : "高开≥+2%：偏延续，不按低吸处理";
+      }
+      const watchOnly = recencyDays === 1 || (gap !== null && gap < -0.02);
+      const score = Math.max(0, Math.min(100, rawScore + scoreAdjustment));
+      const reasons = [
+        recencyDays === 0 ? "当日事件：主窗口，未使用未来行情字段" : "前一交易日事件：降权，仅保留观察，不与当日事件同级",
+        eventKind === "封板" ? "日线/LimitUp 记录确认封板" : "日线触及理论涨停价但收盘未封住，按炸板处理",
+        volumeRatio === null ? "量比缺失：中性计分" : `量比 ${volumeRatio.toFixed(2)}（${volumeRatioSource}）`,
+        themes.length ? "具备主线题材标签" : "无题材标签：按中性档计分",
+        temperature === null ? "情绪温度缺失：中性回退" : `情绪温度 ${temperature.toFixed(1)}，软约束调整 ${sentimentAdjustment} 分`,
+        recencyDays === 1 && gap !== null ? `T+1开盘缺口 ${(gap * 100).toFixed(2)}%，仅用于执行层：${executionTier}` : "T+1开盘缺口尚未知，不参与T日评分",
+      ];
+      candidates.push({
+        stockCode: bar.stockCode, stockName: meta?.stockName ?? bar.stockName, eventDate, recencyDays,
+        eventKind, close: bar.close, changePct: (bar.close / previous.close - 1) * 100,
+        limitPrice: theoreticalLimit, themes, industry, firstLimitTime: firstTime,
+        openCount: meta?.openCount ?? null, volumeRatio, volumeRatioSource,
+        isPromotion: !!meta?.isPromotion, isRebound: !!meta?.isRebound, sealStrengthPct,
+        score, scoreAdjustment, scoreBreakdown: {
+          recency: recencyScore, eventType: eventTypeScore, volumeRatio: volumeScore,
+          openCountReseal: openCountScore, theme: themeScore, sectorFirstSeal: sectorFirstScore,
+          promotion: promotionScore, rebound: reboundScore, sealStrength: sealStrengthScore,
+        },
+        sentimentTemperature: temperature, sentimentAdjustment, executionGapPct: gap,
+        executionTier, watchOnly, reasons,
+      });
+    }
+  }
+  return candidates.sort((a, b) => b.score - a.score || b.eventDate.localeCompare(a.eventDate) || a.stockCode.localeCompare(b.stockCode)).slice(0, 20);
+}
+
 export interface BuildPicksOptions {
   preset?: TrendPresetId;
   maxPerStrategy?: number;
@@ -340,6 +508,7 @@ export interface BuildPicksOptions {
   nextTradeDate?: string;
   /** stockCode → industry (StockBasic), fallback grouping for the same-theme cap. */
   industries?: Map<string, string | null>;
+  eventCandidates?: LimitUpEventCandidate[];
 }
 
 /** 同一题材 / 板块最多几只进入买入清单（其余转为观察） */
@@ -418,7 +587,7 @@ export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions =
   return {
     asOf: date, nextTradeDate, nextTradeDateSource: opts.nextTradeDate ? "override" : "inferred", preset,
     market: { breadth: Number.isFinite(breadth) ? breadth : null, breadth5: Number.isFinite(breadth5) ? breadth5 : null, sentimentStage: stage, limitUpCount: m?.limitUpCount ?? null, brokenRate: Number.isFinite(brokenRate) ? brokenRate : null, regime, maxTotalPositionPct: maxTotal, advice },
-    picks, summary,
+    picks, eventCandidates: opts.eventCandidates ?? [], summary,
     notes: [
       `选股 = 回测同一套 select() 条件（参数预设：${preset}）；回测成交口径为「T+1 开盘价买入」。`,
       "水下低吸 / 横盘低吸 / 突破追涨是执行层细化，未经回测验证；价位由支撑位、箱体、ATR 规则推导，不是对明日走势的预测。",
@@ -454,5 +623,16 @@ export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStr
     db.$queryRaw<Array<{ d: string }>>`SELECT DISTINCT "tradeDate" AS d FROM "DailyBarAll" ORDER BY 1`,
     db.stockBasic.findMany({ select: { stockCode: true, industry: true } }),
   ]);
-  return buildTomorrowPicks(data, { ...opts, preset, backtest, calendar: cal.map((x) => String(x.d).slice(0, 10)), industries: new Map(basics.map((b) => [b.stockCode, b.industry])) });
+  const latestIndex = latestCompleteIndex(data);
+  const currentDate = data.dates[latestIndex], previousDate = data.dates[latestIndex - 1];
+  const [limitRows, temperatureRows] = await Promise.all([
+    db.$queryRaw<LimitUpMetaRow[]>`SELECT "tradeDate", "stockCode", "stockName", "firstLimitTime", "openCount",
+      "sealAmount", "floatMarketCap", "volumeRatio", "boardCount", "isPromotion", "isRebound", "themes", "industry"
+      FROM "LimitUp" WHERE "tradeDate" IN (${currentDate}, ${previousDate})`,
+    db.$queryRaw<SentimentTemperatureRow[]>`SELECT "tradeDate", "sentimentTemperature" FROM "SentimentDaily"
+      WHERE "tradeDate" IN (${currentDate}, ${previousDate})`,
+  ]);
+  const industries = new Map(basics.map((b) => [b.stockCode, b.industry]));
+  const eventCandidates = buildLimitUpEventCandidates(data, limitRows, temperatureRows, industries);
+  return buildTomorrowPicks(data, { ...opts, preset, backtest, eventCandidates, calendar: cal.map((x) => String(x.d).slice(0, 10)), industries });
 }
