@@ -355,10 +355,10 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
   for (const batch of chunk(dailyStockRows, 400)) dbOps.push((tx) => tx.dailyStock.createMany({ data: batch }));
 
   // 7.4 涨停 / 炸板 / 跌停明细 + 连板历史
-  const limitUpRows: Parameters<typeof db.limitUp.createMany>[0]["data"] = [];
-  const brokenRows: Parameters<typeof db.brokenLimit.createMany>[0]["data"] = [];
-  const limitDownRows: Parameters<typeof db.limitDown.createMany>[0]["data"] = [];
-  const boardHistRows: Parameters<typeof db.boardHistory.createMany>[0]["data"] = [];
+  const limitUpRows: Prisma.LimitUpCreateManyInput[] = [];
+  const brokenRows: Prisma.BrokenLimitCreateManyInput[] = [];
+  const limitDownRows: Prisma.LimitDownCreateManyInput[] = [];
+  const boardHistRows: Prisma.BoardHistoryCreateManyInput[] = [];
 
   for (const d of windowDates) {
     const p = poolsOf(d);
@@ -484,7 +484,7 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
       }
     });
 
-    const newsRowsToInsert: Parameters<typeof db.newsItem.createMany>[0]["data"] = [];
+    const newsRowsToInsert: Prisma.NewsItemCreateManyInput[] = [];
     for (const { row, news } of fetched) {
       if (news.length === 0) continue;
       stockNewsFetched += news.length;
@@ -608,7 +608,7 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
   const dsLatestByCode = new Map(
     dailyStockRows.filter((r) => r.tradeDate === latestDate).map((r) => [r.stockCode, r])
   );
-  const surgeRows: Parameters<typeof db.volumeSurge.createMany>[0]["data"] = [];
+  const surgeRows: Prisma.VolumeSurgeCreateManyInput[] = [];
   for (const code of surgeCodes) {
     const meta = klineMeta.get(code);
     const ratio = volumeRatioAt(meta, latestDate);
@@ -681,9 +681,9 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
     }
   }
 
-  const conceptRows: Parameters<typeof db.dailyConcept.createMany>[0]["data"] = [];
-  const sentimentRows: Parameters<typeof db.sentimentDaily.createMany>[0]["data"] = [];
-  const marketRows: Parameters<typeof db.dailyMarket.createMany>[0]["data"] = [];
+  const conceptRows: Prisma.DailyConceptCreateManyInput[] = [];
+  const sentimentRows: Prisma.SentimentDailyCreateManyInput[] = [];
+  const marketRows: Prisma.DailyMarketCreateManyInput[] = [];
 
   for (const d of windowDates) {
     const lu = uniqLimitUp.filter((r) => r.tradeDate === d);
