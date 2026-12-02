@@ -439,8 +439,8 @@ function buildLimitUpEventCandidates(
       const recencyDays = eventDate === currentDate ? 0 : 1;
       const recencyScore = recencyDays === 0 ? 20 : 10;
       const eventTypeScore = eventKind === "封板" ? 15 : 5;
-      const volumeScore = volumeRatio === null ? 7.5 : volumeRatio >= 2 ? 15 : volumeRatio >= 1.5 ? 12 : volumeRatio >= 1 ? 9 : 5;
-      const openCountScore = eventKind === "炸板" || !meta ? 5 : meta.openCount === 0 ? 6 : meta.openCount <= 2 ? 10 : 8;
+      const volumeScore = volumeRatio === null ? 7.5 : volumeRatio >= 2 ? 15 : volumeRatio >= 1 ? 10 : 5;
+      const openCountScore = eventKind === "炸板" || !meta ? 5 : meta.openCount > 0 ? 10 : 6;
       const themeScore = themes.length ? 10 : 5;
       const firstTime = meta?.firstLimitTime ?? null;
       const firstMinutes = timeToMinutes(firstTime);
