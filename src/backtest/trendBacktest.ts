@@ -11,6 +11,10 @@ export interface TrendFeature extends TrendBar {
   ma10:number; ma20:number; ma60:number; ma20Slope10:number; ma60Slope10:number;
   volumeRatio:number; rps60:number; return5:number; return20:number; return60:number;
   amplitude20:number; high20Close:number; high60:number; low20:number; drawdown20:number;
+  /** 20-day average true range (price units); 0 when fewer than 20 bars. */
+  atr20:number;
+  /** Close location inside the day's range: 0=low, 1=high (0.5 for flat bars). */
+  closePos:number;
   isOneWord:boolean; isLimitUp:boolean; isLimitDown:boolean;
 }
 export interface MarketDay { tradeDate:string; limitUpCount:number; brokenCount:number; highestBoard:number; breadthAboveMa20:number; sentimentStage:string|null }
@@ -49,29 +53,69 @@ type Position={
   code:string;name:string;signalDate:string;stage:string;entryDate:string;entryPrice:number;signalClose:number;
   weight:number;cap:number|null;highClose:number;age:number;noNewHigh:number;belowMa20:number;
   pendingExit:string|null;
+  /** ATR20 on the signal day; used by volatility-adaptive stops. */
+  entryAtr:number;
 };
-type StrategySignalContext={rows:TrendFeature[];hist:Map<string,TrendFeature[]>;market:MarketDay;data:TrendDataSet;dayIndex:number;activeStocks:number};
+export type StrategySignalContext={rows:TrendFeature[];hist:Map<string,TrendFeature[]>;market:MarketDay;data:TrendDataSet;dayIndex:number;activeStocks:number};
 type StrategyExitContext={r:TrendFeature;prev:TrendFeature;pos:Position;lowBoardDays:number;p:Params};
 export interface TrendStrategyDefinition {
   schedule:"daily"|"weekly";
   select:(context:StrategySignalContext,params:Params)=>TrendFeature[];
   exit:(context:StrategyExitContext)=>string|null;
+  /** Optional T+1 open check (e.g. skip gap-ups). Returning false skips the entry. */
+  entryFilter?:(context:{r:TrendFeature;prev:TrendFeature;p:Params})=>boolean;
 }
 const DEFAULT_CONFIG:TrendConfig={initialCapital:1_000_000,feeRate:.0015,slippageRate:0,maxPositions:5,maxWeight:.1,maxPortfolioWeight:.5};
+/**
+ * Baseline parameters (2026-11-29 candidate rules). These reproduce docs/baseline-backtest-results.md;
+ * keys added since then (A.noNewHighDays / A.maxHoldingDays) only lift former hard-coded constants.
+ */
 export const trendStrategyDefaults:Record<TrendStrategyId,Params>={
-  A_BREAKOUT_60:{breakoutMax:1.03,dayReturnMax:.095,vrMin:1.5,vrMax:4},
+  A_BREAKOUT_60:{breakoutMax:1.03,dayReturnMax:.095,vrMin:1.5,vrMax:4,noNewHighDays:5,maxHoldingDays:20},
   B_LIMITUP_MIDCAP:{limitUpsMin:30,brokenRateMax:.30,themeLimitUpsMin:3,return20Min:.10,return20Max:.45,vrMin:1.2,vrMax:3.5,highCloseRatio:.92},
   C_PULLBACK_MA10:{slopeMin:0,pullbackLow:.98,pullbackHigh:1.02,pullbackVolumeMax:.7,maxDrawdown:.07,maxHoldingDays:20},
   D_SIZE_RPS_ROTATION:{rpsMin:.8,tierGap:.03,maxDrawdown:.12,volumeMin:.8,volumeMax:2.5},
 };
+export type TrendPresetId="baseline"|"optimized";
+/**
+ * Optional parameter layers on top of the defaults. Every optional key is OFF when absent or 0.
+ * "optimized" holds the code-review proposals (see docs/strategy-review.md). They are NOT validated
+ * against the full database yet: run `bun run backtest:trend all --preset optimized`, compare with the
+ * baseline and check the ±20% table before promoting any of them into trendStrategyDefaults.
+ *  - useAbsVr/vrQuantile: volume ratio must sit in [vrMin,vrMax] AND above the stock's own rolling q80
+ *  - rpsMin: relative-strength floor;  closePosMin: close in the upper part of the day's range
+ *  - regimeBreadthMin: 5-day average share of stocks above MA20 (index-timing proxy; no index table in DB)
+ *  - maxOpenGap: skip T+1 entry when the open gaps up more than this
+ *  - atrStopMult/stopMin/stopMax: volatility-adaptive initial stop; trailAtrMult: chandelier trail
+ *  - confirmVolMin/useBreakPrevHigh/useHoldMa60: stricter C confirmation; ddAtrMult/ddMax: adaptive 7–10% trail
+ */
+export const trendStrategyPresets:Record<TrendPresetId,Partial<Record<TrendStrategyId,Params>>>={
+  baseline:{},
+  optimized:{
+    A_BREAKOUT_60:{useAbsVr:1,vrQuantile:.8,rpsMin:.8,closePosMin:.6,regimeBreadthMin:.45,maxOpenGap:.03,atrStopMult:1.5,stopMin:.03,stopMax:.07,trailAtrMult:3},
+    // C: confirmVolMin / useBreakPrevHigh are available but left off — stacking them starves C of trades.
+    C_PULLBACK_MA10:{rpsMin:.7,regimeBreadthMin:.45,maxOpenGap:.03,useHoldMa60:1,ddAtrMult:3,ddMax:.10,maxHoldingDays:30},
+    D_SIZE_RPS_ROTATION:{tierGap:.025},
+  },
+};
+export function resolveParams(strategy:TrendStrategyId,overrides:Partial<Params>={},preset:TrendPresetId="baseline"):Params{
+  const out:Params={...trendStrategyDefaults[strategy],...(trendStrategyPresets[preset][strategy]??{})};
+  for(const [k,v] of Object.entries(overrides))if(typeof v==="number")out[k]=v;
+  return out;
+}
+/** On/off switches (use*) are not scaled in the ±20% sensitivity sweep. */
+const isSwitchParam=(name:string)=>/^use[A-Z]/.test(name);
 const pct=(a:number,b:number)=>b>0?a/b-1:0;
 const avg=(a:number[])=>a.length?a.reduce((s,x)=>s+x,0)/a.length:0;
 const quantile=(xs:number[],q:number)=>{const a=xs.filter(Number.isFinite).sort((x,y)=>x-y);if(!a.length)return NaN;const p=Math.max(0,Math.min(1,q))*(a.length-1),i=Math.floor(p);return a[i]+(a[Math.ceil(p)]-a[i])*(p-i);};
 const key=(d:string,c:string)=>d+"|"+c;
+const clamp=(x:number,lo:number,hi:number)=>Math.max(lo,Math.min(hi,x));
+/** Number of elements <= x in an ascending array. */
+function upperBound(a:number[],x:number){let lo=0,hi=a.length;while(lo<hi){const m=(lo+hi)>>1;if(a[m]<=x)lo=m+1;else hi=m;}return lo;}
 function limitRate(code:string,name:string){const digits=code.replace(/\D/g,"");if(/^(688|689|300|301)/.test(digits))return .20;if(/^(4|8|92)/.test(digits))return .30;if(/ST/i.test(name))return .05;return .10;}
 function validBar(b:TrendBar){return [b.open,b.high,b.low,b.close,b.volume].every(Number.isFinite)&&b.open>0&&b.high>0&&b.low>0&&b.close>0&&b.volume>0;}
 function rollingBand(a:number[],lo:number,hi:number,fl:number,fh:number){const x=a.filter(Number.isFinite).slice(-60);return x.length>=20?[quantile(x,lo),quantile(x,hi)] as const:[fl,fh] as const;}
-function buildFeatures(bars:TrendBar[]){
+export function buildFeatures(bars:TrendBar[]){
   const groups=new Map<string,TrendBar[]>();for(const b of bars){const a=groups.get(b.stockCode)||[];a.push(b);groups.set(b.stockCode,a);}
   const out=new Map<string,TrendFeature[]>();
   for(const rows of groups.values()){
@@ -91,23 +135,76 @@ function buildFeatures(bars:TrendBar[]){
         low20:s20.length===20?Math.min(...s20.map(x=>x.low)):0,
         drawdown20:s20.length===20?1-Math.min(...s20.map(x=>x.close))/Math.max(...s20.map(x=>x.close)):Infinity,
         isOneWord:Math.abs(b.high-b.low)<1e-6,isLimitUp:Math.abs(b.close-prev*(1+b.limitRate))<=.01,
-        isLimitDown:Math.abs(b.close-prev*(1-b.limitRate))<=.01};
+        isLimitDown:Math.abs(b.close-prev*(1-b.limitRate))<=.01,
+        atr20:s20.length===20?avg(s20.map((x,j)=>{const pc=rows[i-19+j-1]?.close??x.open;return Math.max(x.high-x.low,Math.abs(x.high-pc),Math.abs(x.low-pc));})):0,
+        closePos:b.high>b.low?(b.close-b.low)/(b.high-b.low):.5};
       const a=out.get(b.tradeDate)||[];a.push(f);out.set(b.tradeDate,a);
     }
   }
-  for(const rows of out.values()){const all=rows.filter(x=>x.tradingAge>=61&&x.return60!==0).map(x=>x.return60);for(const r of rows){let n=0;for(const x of all)if(x<=r.return60)n++;r.rps60=all.length&&r.tradingAge>=61&&r.return60!==0?n/all.length:0;}}
+  // RPS60 = share of eligible stocks whose 60-day return <= this stock's. Sorted + upper-bound search
+  // gives the same inclusive count as the former O(n^2) double loop.
+  for(const rows of out.values()){const all=rows.filter(x=>x.tradingAge>=61&&x.return60!==0).map(x=>x.return60).sort((a,b)=>a-b);for(const r of rows){r.rps60=all.length&&r.tradingAge>=61&&r.return60!==0?upperBound(all,r.return60)/all.length:0;}}
   return out;
 }
-const baseEligible=(r:TrendFeature)=>r.status==="active"&&!r.isSt&&r.tradingAge>=120&&!r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&!r.isLimitDown;
+export const baseEligible=(r:TrendFeature)=>r.status==="active"&&!r.isSt&&r.tradingAge>=120&&!r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&!r.isLimitDown;
 function buyableAtOpen(r:TrendFeature,prevClose:number){const upperLimit=prevClose*(1+r.limitRate);return !r.isSuspended&&r.open>0&&Math.abs(r.open-upperLimit)>.01;}
 function sellableAtOpen(r:TrendFeature,prevClose:number){const lowerLimit=prevClose*(1-r.limitRate);return !r.isSuspended&&r.open>0&&Math.abs(r.open-lowerLimit)>.01;}
-function signalA(rows:TrendFeature[],hist:Map<string,TrendFeature[]>,p:Params){
- return rows.filter(r=>{const h=hist.get(r.stockCode)||[],prior=h.slice(-60),hi=prior.length===60?Math.max(...prior.map(x=>x.high)):0;
- const [lo,up]=rollingBand(prior.map(x=>x.volumeRatio),.6,.95,p.vrMin,p.vrMax),cap=r.floatMarketCap??NaN;
- return baseEligible(r)&&prior.length===60&&r.close/hi>1&&r.close/hi<=p.breakoutMax&&pct(r.close,prior[prior.length-1].close)<p.dayReturnMax
- &&r.volumeRatio>=lo&&r.volumeRatio<=up&&r.ma20>r.ma60&&r.close>r.ma20
- &&Number.isFinite(cap)&&cap>=50e8&&cap<=800e8;}).sort((a,b)=>b.rps60-a.rps60);
+
+// ---------- shared helpers (formerly duplicated inline in each signal / runCore) ----------
+type Hist=Map<string,TrendFeature[]>;
+/** Prior bars of a stock (oldest first, today excluded while signals run). */
+export const histOf=(hist:Hist,code:string)=>hist.get(code)||[];
+/** Previous bar: yesterday's row if present, else the stock's most recent historical bar. */
+function lastBarOf(prev:Map<string,TrendFeature>,hist:Hist,code:string){const h=hist.get(code);return prev.get(code)||h?.[h.length-1];}
+export function capGroupOf(cap:number|null){return cap===null?"UNKNOWN":cap<50e8?"<50亿":cap<100e8?"50-100亿":cap<300e8?"100-300亿":cap<500e8?"300-500亿":cap<800e8?"500-800亿":">800亿";}
+const capIn=(r:TrendFeature,min:number,max:number)=>{const cap=r.floatMarketCap??NaN;return Number.isFinite(cap)&&cap>=min&&cap<=max;};
+/** Optional numeric parameter; absent means 0 (= filter off). */
+const opt=(p:Params,k:string)=>p[k]??0;
+const on=(p:Params,k:string)=>opt(p,k)>=.5;
+/** Average market breadth (share of stocks closing above MA20) over the last n signal days, inclusive. */
+export function breadthAvg(data:TrendDataSet,dayIndex:number,n=5){const xs:number[]=[];for(let i=Math.max(0,dayIndex-n+1);i<=dayIndex;i++){const m=data.marketByDate.get(data.dates[i]);if(m)xs.push(m.breadthAboveMa20);}return xs.length?avg(xs):NaN;}
+/** Market-regime gate. The DB has no index daily bars, so breadth stands in for "index > MA". */
+const regimeOk=(c:StrategySignalContext,p:Params)=>!(opt(p,"regimeBreadthMin")>0)||breadthAvg(c.data,c.dayIndex)>=p.regimeBreadthMin;
+/** Rolling quantile of a stock's own prior volume ratios; zeros (missing history) are dropped. */
+function ownVrQuantile(prior:TrendFeature[],q:number){const xs=prior.map(x=>x.volumeRatio).filter(x=>Number.isFinite(x)&&x>0).slice(-60);return xs.length>=20?quantile(xs,q):NaN;}
+const gapFilter=({r,prev,p}:{r:TrendFeature;prev:TrendFeature;p:Params})=>!(opt(p,"maxOpenGap")>0)||r.open/prev.close-1<=p.maxOpenGap;
+/** Rebuild the rolling per-stock history (<=120 bars) exactly as runCore sees it before processing data.dates[index]. */
+export function buildHistUntil(data:TrendDataSet,index:number):Hist{
+ const hist:Hist=new Map(),push=(d:string)=>{for(const r of data.barsByDate.get(d)||[]){const a=hist.get(r.stockCode)||[];a.push(r);if(a.length>120)a.shift();hist.set(r.stockCode,a);}};
+ for(const d of data.warmupDates)push(d);for(let i=0;i<index;i++)push(data.dates[i]);return hist;
 }
+
+// ---------- A: 60-day breakout ----------
+function signalA(c:StrategySignalContext,p:Params){
+ if(!regimeOk(c,p))return[];
+ return c.rows.filter(r=>{
+  const prior=histOf(c.hist,r.stockCode).slice(-60);
+  if(!baseEligible(r)||prior.length!==60)return false;
+  const hi=Math.max(...prior.map(x=>x.high));
+  let volOk:boolean;
+  if(on(p,"useAbsVr")){
+   // Absolute band from the rule book plus "unusual for this stock" floor. The legacy band below used the
+   // stock's own [q60,q95] and silently ignored vrMin/vrMax (see flat vrMin/vrMax rows in the baseline sensitivity table).
+   const floor=ownVrQuantile(prior,p.vrQuantile||.8);
+   volOk=r.volumeRatio>=p.vrMin&&r.volumeRatio<=p.vrMax&&(!Number.isFinite(floor)||r.volumeRatio>=floor);
+  }else{const [lo,up]=rollingBand(prior.map(x=>x.volumeRatio),.6,.95,p.vrMin,p.vrMax);volOk=r.volumeRatio>=lo&&r.volumeRatio<=up;}
+  return r.close/hi>1&&r.close/hi<=p.breakoutMax&&pct(r.close,prior[prior.length-1].close)<p.dayReturnMax
+   &&volOk&&r.ma20>r.ma60&&r.close>r.ma20&&capIn(r,50e8,800e8)
+   &&r.rps60>=opt(p,"rpsMin")&&r.closePos>=opt(p,"closePosMin");
+ }).sort((a,b)=>b.rps60-a.rps60);
+}
+function exitA({r,pos,p}:StrategyExitContext){
+ const atrStop=opt(p,"atrStopMult")>0&&pos.entryAtr>0;
+ const factor=atrStop?1-clamp(p.atrStopMult*pos.entryAtr/pos.signalClose,p.stopMin||.03,p.stopMax||.08):opt(p,"stopPct")>0?1-p.stopPct:.95;
+ if(r.close<r.ma20)return"收盘跌破MA20";
+ if(r.close<pos.signalClose*factor)return atrStop?"跌破突破日收盘ATR止损":"跌破突破日收盘"+(+((1-factor)*100).toFixed(1))+"%";
+ if(opt(p,"trailAtrMult")>0&&r.atr20>0&&pos.highClose>pos.entryPrice&&r.close<pos.highClose-p.trailAtrMult*r.atr20)return"吊灯止损(最高收盘-ATR)";
+ if(pos.age>=p.noNewHighDays&&pos.noNewHigh>=p.noNewHighDays)return p.noNewHighDays+"日未创新高";
+ if(pos.age>=p.maxHoldingDays)return"持有满"+p.maxHoldingDays+"日";
+ return null;
+}
+
+// ---------- B: limit-up mid-cap (not runnable, kept as-is) ----------
 function signalB(rows:TrendFeature[],hist:Map<string,TrendFeature[]>,m:MarketDay,data:TrendDataSet,di:number,p:Params){
  const pd=data.dates[di-1],pm=pd?data.marketByDate.get(pd):undefined;
  if(m.highestBoard<4||m.highestBoard<(pm?.highestBoard??0)||m.limitUpCount<p.limitUpsMin||m.brokenCount/Math.max(1,m.limitUpCount+m.brokenCount)>=p.brokenRateMax)return[];
@@ -115,34 +212,54 @@ function signalB(rows:TrendFeature[],hist:Map<string,TrendFeature[]>,m:MarketDay
  const qualified=[...themes].filter(([t,n])=>n>=p.themeLimitUpsMin&&!!pd&&(data.themeByDate.get(pd)?.get(t)??0)>=p.themeLimitUpsMin);
  if(!qualified.length)return[];
  const score=(r:TrendFeature)=>{const own=data.stockThemes.get(key(m.tradeDate,r.stockCode))||[],direct=qualified.filter(([t])=>own.includes(t)).reduce((v,[,n])=>Math.max(v,n),0);return direct*r.rps60;};
- return rows.filter(r=>{const h=hist.get(r.stockCode)||[],cap=r.floatMarketCap??NaN,[lo,hi]=rollingBand(h.map(x=>x.volumeRatio),.6,.95,p.vrMin,p.vrMax);
+ return rows.filter(r=>{const h=histOf(hist,r.stockCode),cap=r.floatMarketCap??NaN,[lo,hi]=rollingBand(h.map(x=>x.volumeRatio),.6,.95,p.vrMin,p.vrMax);
  return baseEligible(r)&&h.length>=60&&score(r)>0&&Number.isFinite(cap)&&cap>=50e8&&cap<=500e8&&r.close>r.ma20&&r.ma20>r.ma60&&r.ma20Slope10>0
  &&r.return20>=p.return20Min&&r.return20<=p.return20Max&&r.volumeRatio>=lo&&r.volumeRatio<=hi&&r.close>=r.high20Close*p.highCloseRatio
  &&![...h.slice(-5),r].some((x,i,a)=>i>0&&pct(x.close,a[i-1].close)<-.07);}).sort((a,b)=>score(b)-score(a)).slice(0,3);
 }
-function signalC(rows:TrendFeature[],hist:Map<string,TrendFeature[]>,p:Params){
- return rows.filter(r=>{const h=hist.get(r.stockCode)||[],cap=r.floatMarketCap??NaN,window=h.slice(-8);
- const pull=window.some((x,i)=>i>=2&&i<=7&&x.low>=x.ma20*p.pullbackLow&&x.low<=x.ma20*p.pullbackHigh&&x.volumeRatio<=p.pullbackVolumeMax&&window.slice(i).every((day,j,arr)=>j===0||pct(day.close,arr[j-1].close)>-.07));
- return baseEligible(r)&&h.length>=60&&Number.isFinite(cap)&&cap>=30e8&&cap<=500e8&&r.close>r.ma60&&r.ma20>r.ma60&&r.ma20Slope10>p.slopeMin
- &&pull&&r.close>r.open&&r.close>r.ma10&&r.close>r.ma20;
+
+// ---------- C: MA20 pullback ----------
+function signalC(c:StrategySignalContext,p:Params){
+ if(!regimeOk(c,p))return[];
+ return c.rows.filter(r=>{
+  const h=histOf(c.hist,r.stockCode);
+  if(!baseEligible(r)||h.length<60)return false;
+  const window=h.slice(-8),last=h[h.length-1];
+  const pull=window.some((x,i)=>i>=2&&i<=7&&x.low>=x.ma20*p.pullbackLow&&x.low<=x.ma20*p.pullbackHigh&&x.volumeRatio<=p.pullbackVolumeMax
+   &&(!on(p,"useHoldMa60")||x.close>=x.ma60)&&window.slice(i).every((day,j,arr)=>j===0||pct(day.close,arr[j-1].close)>-.07));
+  return capIn(r,30e8,500e8)&&r.close>r.ma60&&r.ma20>r.ma60&&r.ma20Slope10>p.slopeMin
+   &&pull&&r.close>r.open&&r.close>r.ma10&&r.close>r.ma20
+   &&r.rps60>=opt(p,"rpsMin")&&r.volumeRatio>=opt(p,"confirmVolMin")&&(!on(p,"useBreakPrevHigh")||r.close>last.high);
  }).sort((a,b)=>b.rps60-a.rps60).slice(0,3);
 }
-function signalD(rows:TrendFeature[],hist:Map<string,TrendFeature[]>,p:Params,activeStocks:number){
+function exitC({r,pos,p}:StrategyExitContext){
+ if(pos.belowMa20>=2)return"连续两日跌破MA20";
+ const adaptive=opt(p,"ddAtrMult")>0&&r.atr20>0,dd=adaptive?clamp(p.ddAtrMult*r.atr20/pos.highClose,p.maxDrawdown,p.ddMax||.10):p.maxDrawdown;
+ if(r.close<=pos.highClose*(1-dd))return adaptive?"最高收盘回撤(ATR自适应)":"最高收盘回撤"+(+(dd*100).toFixed(1))+"%";
+ if(pos.age>=p.maxHoldingDays)return"持有满"+p.maxHoldingDays+"日";
+ return null;
+}
+
+// ---------- D: size-tier rotation ----------
+function signalD(c:StrategySignalContext,p:Params){
+ const rows=c.rows;
+ if(!regimeOk(c,p))return[];
  const caps=rows.map(x=>x.floatMarketCap).filter((x):x is number=>x!==null&&Number.isFinite(x)&&x>0);
- if(!rows.length||caps.length/Math.max(1,activeStocks)<.5)return[];
+ if(!rows.length||caps.length/Math.max(1,c.activeStocks)<.5)return[];
  const q30=quantile(caps,.3),q80=quantile(caps,.8);
  const tier=(r:TrendFeature)=>r.floatMarketCap===null?null:r.floatMarketCap<=q30?"SMALL":r.floatMarketCap>=q80?"LARGE":"MID";
  const scores=["LARGE","MID","SMALL"].map(name=>{const a=rows.filter(r=>baseEligible(r)&&tier(r)===name&&r.return20!==0);return{name,a,ret:avg(a.map(x=>x.return20))};}).filter(x=>x.a.length).sort((a,b)=>b.ret-a.ret);
  if(scores.length<2||scores[0].ret<=0||scores[0].ret-scores[1].ret<p.tierGap)return[];
- return scores[0].a.filter(r=>{const h=hist.get(r.stockCode)||[],vol=avg(h.slice(-19).map(x=>x.volumeRatio).concat([r.volumeRatio]));
+ return scores[0].a.filter(r=>{const h=histOf(c.hist,r.stockCode),vol=avg(h.slice(-19).map(x=>x.volumeRatio).concat([r.volumeRatio]));
  return r.rps60>=p.rpsMin&&r.close>r.ma20&&r.ma20>r.ma60&&r.drawdown20<=p.maxDrawdown&&vol>=p.volumeMin&&vol<=p.volumeMax;
  }).sort((a,b)=>b.rps60-a.rps60).slice(0,5);
 }
+
 export const trendStrategyDefinitions:Record<TrendStrategyId,TrendStrategyDefinition>={
- A_BREAKOUT_60:{schedule:"daily",select:(c,p)=>signalA(c.rows,c.hist,p),exit:({r,pos})=>r.close<r.ma20?"收盘跌破MA20":r.close<pos.signalClose*.95?"跌破突破日收盘5%":pos.age>=5&&pos.noNewHigh>=5?"5日未创新高":pos.age>=20?"持有满20日":null},
+ A_BREAKOUT_60:{schedule:"daily",select:signalA,exit:exitA,entryFilter:gapFilter},
  B_LIMITUP_MIDCAP:{schedule:"daily",select:(c,p)=>signalB(c.rows,c.hist,c.market,c.data,c.dayIndex,p),exit:({r,prev,pos,lowBoardDays})=>r.close<r.ma10?"收盘跌破MA10":pct(r.close,prev.close)<-.07&&r.volumeRatio>2?"单日跌幅超7%且VR>2":lowBoardDays>=2?"市场连板高度连续两日降至2及以下":r.close<=pos.highClose*.92?"最高收盘回撤8%":pos.age>=10?"持有满10日":null},
- C_PULLBACK_MA10:{schedule:"daily",select:(c,p)=>signalC(c.rows,c.hist,p),exit:({r,pos,p})=>pos.belowMa20>=2?"连续两日跌破MA20":r.close<=pos.highClose*(1-p.maxDrawdown)?"最高收盘回撤7%":pos.age>=p.maxHoldingDays?"持有满20日":null},
- D_SIZE_RPS_ROTATION:{schedule:"weekly",select:(c,p)=>signalD(c.rows,c.hist,p,c.activeStocks),exit:({r})=>r.close<r.ma20?"日频硬止损跌破MA20":null},
+ C_PULLBACK_MA10:{schedule:"daily",select:signalC,exit:exitC,entryFilter:gapFilter},
+ D_SIZE_RPS_ROTATION:{schedule:"weekly",select:signalD,exit:({r})=>r.close<r.ma20?"日频硬止损跌破MA20":null},
 };
 function ddOf(rs:number[]){let e=1,peak=1,dd=0;for(const r of rs){e*=1+r;peak=Math.max(peak,e);dd=Math.min(dd,e/peak-1);}return dd*100;}
 function metrics(strategy:TrendStrategyId,trades:TrendTrade[],curve:Array<{tradeDate:string;equity:number;dailyReturn:number;validTradingDay:boolean}>,dates:string[],validTradingDays:number,exposure:number,stageReturns:Map<string,number[]>,capReturns:Map<string,number[]>):TrendMetrics{
@@ -176,11 +293,11 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
  for(let i=0;i<data.dates.length;i++){
   const date=data.dates[i],rows=data.barsByDate.get(date)||[],by=new Map(rows.map(x=>[x.stockCode,x])),prevDate=data.dates[i-1],prevRows=prevDate?data.barsByDate.get(prevDate)||[]:[],prev=new Map(prevRows.map(x=>[x.stockCode,x]));
   const cov=data.coverage.find(x=>x.tradeDate===date),m=data.marketByDate.get(date)!;let pnl=0;const byStage=new Map<string,number>(),byCap=new Map<string,number>(),byStageWeight=new Map<string,number>(),byCapWeight=new Map<string,number>();
-  const addPnl=(pos:Position,value:number)=>{pnl+=value;byStage.set(pos.stage,(byStage.get(pos.stage)||0)+value);byStageWeight.set(pos.stage,(byStageWeight.get(pos.stage)||0)+pos.weight);const c=pos.cap===null?"UNKNOWN":pos.cap<50e8?"<50亿":pos.cap<100e8?"50-100亿":pos.cap<300e8?"100-300亿":pos.cap<500e8?"300-500亿":pos.cap<800e8?"500-800亿":">800亿";byCap.set(c,(byCap.get(c)||0)+value);byCapWeight.set(c,(byCapWeight.get(c)||0)+pos.weight);};
-  if(cov?.dataGap){pending.clear();if(positions.size)exposure++;for(const [code,pos] of positions){const r=by.get(code),pr=prev.get(code)||hist.get(code)?.[hist.get(code)!.length-1];pos.age++;if(r){if(pr)addPnl(pos,pos.weight*pct(r.close,pr.close));else addPnl(pos,0);pos.noNewHigh=r.close>pos.highClose?0:pos.noNewHigh+1;pos.highClose=Math.max(pos.highClose,r.close);pos.belowMa20=r.close<r.ma20?pos.belowMa20+1:0;}}for(const k of stageKeys){const w=byStageWeight.get(k)||0;stageReturns.get(k)!.push(w?(byStage.get(k)||0)/w:0);stageWeights.get(k)!.push(w);}for(const k of capKeys){const w=byCapWeight.get(k)||0;capReturns.get(k)!.push(w?(byCap.get(k)||0)/w:0);capWeights.get(k)!.push(w);}equity*=1+pnl;curve.push({tradeDate:date,equity,dailyReturn:pnl,validTradingDay:false});for(const r of rows){const a=hist.get(r.stockCode)||[];a.push(r);if(a.length>120)a.shift();hist.set(r.stockCode,a);}continue;}
+  const addPnl=(pos:Position,value:number)=>{pnl+=value;byStage.set(pos.stage,(byStage.get(pos.stage)||0)+value);byStageWeight.set(pos.stage,(byStageWeight.get(pos.stage)||0)+pos.weight);const c=capGroupOf(pos.cap);byCap.set(c,(byCap.get(c)||0)+value);byCapWeight.set(c,(byCapWeight.get(c)||0)+pos.weight);};
+  if(cov?.dataGap){pending.clear();if(positions.size)exposure++;for(const [code,pos] of positions){const r=by.get(code),pr=lastBarOf(prev,hist,code);pos.age++;if(r){if(pr)addPnl(pos,pos.weight*pct(r.close,pr.close));else addPnl(pos,0);pos.noNewHigh=r.close>pos.highClose?0:pos.noNewHigh+1;pos.highClose=Math.max(pos.highClose,r.close);pos.belowMa20=r.close<r.ma20?pos.belowMa20+1:0;}}for(const k of stageKeys){const w=byStageWeight.get(k)||0;stageReturns.get(k)!.push(w?(byStage.get(k)||0)/w:0);stageWeights.get(k)!.push(w);}for(const k of capKeys){const w=byCapWeight.get(k)||0;capReturns.get(k)!.push(w?(byCap.get(k)||0)/w:0);capWeights.get(k)!.push(w);}equity*=1+pnl;curve.push({tradeDate:date,equity,dailyReturn:pnl,validTradingDay:false});for(const r of rows){const a=hist.get(r.stockCode)||[];a.push(r);if(a.length>120)a.shift();hist.set(r.stockCode,a);}continue;}
   validTradingDays++;
   for(const [code,pos] of [...positions]){
-   const r=by.get(code),pr=prev.get(code)||hist.get(code)?.[hist.get(code)!.length-1];
+   const r=by.get(code),pr=lastBarOf(prev,hist,code);
    if(!r){if(pos.entryDate!==date)pos.age++;continue;}
    if(!pr)continue;
    if(pos.pendingExit&&sellableAtOpen(r,pr.close)){
@@ -190,14 +307,15 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
    }else if(pos.pendingExit){addPnl(pos,pos.weight*pct(r.close,pr.close));}
    else addPnl(pos,pos.weight*pct(r.close,pr.close));
   }
-  for(const code of [...pending]){pending.delete(code);if(positions.size>=cfg.maxPositions)continue;const r=by.get(code),pr=prev.get(code)||hist.get(code)?.[hist.get(code)!.length-1];if(!r||!pr||positions.has(code)||!buyableAtOpen(r,pr.close))continue;
+  for(const code of [...pending]){pending.delete(code);if(positions.size>=cfg.maxPositions)continue;const r=by.get(code),pr=lastBarOf(prev,hist,code);if(!r||!pr||positions.has(code)||!buyableAtOpen(r,pr.close))continue;
+   if(definition.entryFilter&&!definition.entryFilter({r,prev:pr,p}))continue;
    const weight=Math.min(cfg.maxWeight,cfg.maxPortfolioWeight/cfg.maxPositions),entry=r.open*(1+cfg.slippageRate),signalDate=prevDate||date,stageCandidate=data.marketByDate.get(signalDate)?.sentimentStage,stage=stageKeys.includes(stageCandidate||"")?stageCandidate!:"UNLABELED";
-   positions.set(code,{code,name:r.stockName,signalDate,stage,entryDate:date,entryPrice:entry,signalClose:pr.close,weight,cap:r.floatMarketCap,highClose:r.close,age:1,noNewHigh:0,belowMa20:0,pendingExit:null});
+   positions.set(code,{code,name:r.stockName,signalDate,stage,entryDate:date,entryPrice:entry,signalClose:pr.close,weight,cap:r.floatMarketCap,highClose:r.close,age:1,noNewHigh:0,belowMa20:0,pendingExit:null,entryAtr:pr.atr20});
    addPnl(positions.get(code)!,weight*(pct(r.close,entry)-cfg.feeRate/2));
   }
-  for(const [code,pos] of positions){const r=by.get(code),pr=prev.get(code)||hist.get(code)?.[hist.get(code)!.length-1];if(!r||!pr||pos.entryDate===date)continue;pos.age++;pos.noNewHigh=r.close>pos.highClose?0:pos.noNewHigh+1;pos.highClose=Math.max(pos.highClose,r.close);pos.belowMa20=r.close<r.ma20?pos.belowMa20+1:0;}
+  for(const [code,pos] of positions){const r=by.get(code),pr=lastBarOf(prev,hist,code);if(!r||!pr||pos.entryDate===date)continue;pos.age++;pos.noNewHigh=r.close>pos.highClose?0:pos.noNewHigh+1;pos.highClose=Math.max(pos.highClose,r.close);pos.belowMa20=r.close<r.ma20?pos.belowMa20+1:0;}
   if(m.highestBoard>=4)seenFourBoard=true;if(seenFourBoard&&m.highestBoard<=2)lowBoardDays++;else lowBoardDays=0;
-  for(const [code,pos] of positions){const r=by.get(code),pr=prev.get(code)||hist.get(code)?.[hist.get(code)!.length-1];if(!r||!pr||pos.pendingExit)continue;const why=definition.exit({r,prev:pr,pos,lowBoardDays,p});if(why){pos.pendingExit=why;}}
+  for(const [code,pos] of positions){const r=by.get(code),pr=lastBarOf(prev,hist,code);if(!r||!pr||pos.pendingExit)continue;const why=definition.exit({r,prev:pr,pos,lowBoardDays,p});if(why){pos.pendingExit=why;}}
   const next=data.dates[i+1];
   if(next){
    const context:StrategySignalContext={rows,hist,market:m,data,dayIndex:i,activeStocks:cov?.activeStocks??rows.length};
@@ -209,7 +327,7 @@ function runCore(data:TrendDataSet,strategy:TrendStrategyId,p:Params,cfg:TrendCo
  }
  const last=data.dates[data.dates.length-1],end=data.barsByDate.get(last)||[],lastIndex=curve.length-1;
  for(const pos of positions.values()){const r=end.find(x=>x.stockCode===pos.code)||hist.get(pos.code)?.[hist.get(pos.code)!.length-1];if(!r)continue;const gross=pct(r.close,pos.entryPrice),exitReason=r.tradeDate===last?"样本期末按收盘估值":"样本期末最近可用收盘估值";trades.push({strategy,stockCode:pos.code,stockName:pos.name,signalDate:pos.signalDate,stage:pos.stage,entryDate:pos.entryDate,entryPrice:pos.entryPrice,exitDate:last,exitPrice:r.close,weight:pos.weight,grossReturn:gross,netReturn:gross-cfg.feeRate,holdingDays:pos.age,exitReason,floatMarketCap:pos.cap});
-  if(lastIndex>=0){const feeImpact=pos.weight*cfg.feeRate/2,previousEquity=lastIndex>0?curve[lastIndex-1].equity:1;curve[lastIndex].equity*=1-feeImpact;curve[lastIndex].dailyReturn=curve[lastIndex].equity/previousEquity-1;const stageWeight=stageWeights.get(pos.stage)?.[lastIndex]||0;if(stageWeight>0)stageReturns.get(pos.stage)![lastIndex]-=feeImpact/stageWeight;const capKey=pos.cap===null?"UNKNOWN":pos.cap<50e8?"<50亿":pos.cap<100e8?"50-100亿":pos.cap<300e8?"100-300亿":pos.cap<500e8?"300-500亿":pos.cap<800e8?"500-800亿":">800亿",capWeight=capWeights.get(capKey)?.[lastIndex]||0;if(capWeight>0)capReturns.get(capKey)![lastIndex]-=feeImpact/capWeight;}
+  if(lastIndex>=0){const feeImpact=pos.weight*cfg.feeRate/2,previousEquity=lastIndex>0?curve[lastIndex-1].equity:1;curve[lastIndex].equity*=1-feeImpact;curve[lastIndex].dailyReturn=curve[lastIndex].equity/previousEquity-1;const stageWeight=stageWeights.get(pos.stage)?.[lastIndex]||0;if(stageWeight>0)stageReturns.get(pos.stage)![lastIndex]-=feeImpact/stageWeight;const capKey=capGroupOf(pos.cap),capWeight=capWeights.get(capKey)?.[lastIndex]||0;if(capWeight>0)capReturns.get(capKey)![lastIndex]-=feeImpact/capWeight;}
  }
  return{trades,curve,validTradingDays,exposure:data.dates.length?exposure/data.dates.length:0,stageReturns,capReturns};
 }
@@ -258,10 +376,14 @@ export async function runTrendBacktest(strategy:TrendStrategyId,overrides:Partia
  // B excludes limit-up stocks, so its candidate universe is undefined without historical full-market membership snapshots.
  if(strategy==="B_LIMITUP_MIDCAP")throw new Error("STRATEGY_NOT_IMPLEMENTED: B_LIMITUP_MIDCAP requires date-keyed theme membership for non-limit-up stocks; current LimitUp.themes and DailyConcept.members cover limit-up stocks only. Do not interpret zero candidates/trades as no signal.");
  const data=await loadTrendData();assertBacktestCoverage(data.coverage);
+ return runTrendBacktestOnData(data,strategy,overrides,config);
+}
+/** Pure (DB-free) entry point: same computation as runTrendBacktest on an already-loaded data set. */
+export function runTrendBacktestOnData(data:TrendDataSet,strategy:TrendStrategyId,overrides:Partial<Params>={},config:Partial<TrendConfig>={}):TrendBacktestResult{
  const capRate=data.coverage.reduce((n,x)=>n+x.capStocks,0)/Math.max(1,data.coverage.reduce((n,x)=>n+x.activeStocks,0));
- const cfg={...DEFAULT_CONFIG,...config},params={...trendStrategyDefaults[strategy],...overrides};
+ const cfg={...DEFAULT_CONFIG,...config},params=resolveParams(strategy,overrides);
  const base=runCore(data,strategy,params,cfg),toMetrics=(r:ReturnType<typeof runCore>)=>metrics(strategy,r.trades,r.curve,data.dates,r.validTradingDays,r.exposure,r.stageReturns,r.capReturns);
- const sensitivity:TrendBacktestResult["sensitivity"]=[];for(const [name,value]of Object.entries(params)){if(!Number.isFinite(value)||value===0)continue;
+ const sensitivity:TrendBacktestResult["sensitivity"]=[];for(const [name,value]of Object.entries(params)){if(!Number.isFinite(value)||value===0||isSwitchParam(name))continue;
   const lo=runCore(data,strategy,{...params,[name]:value*.8},cfg),hi=runCore(data,strategy,{...params,[name]:value*1.2},cfg);
   sensitivity.push({parameter:name,base:value,minus20:toMetrics(lo),plus20:toMetrics(hi)});}
  const frictionSensitivity:TrendBacktestResult["frictionSensitivity"]=[];for(const feeRate of [.0015,.002,.003])for(const slippageRate of [0,.0005,.001]){
