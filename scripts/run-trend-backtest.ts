@@ -1,17 +1,27 @@
-import { mkdir, rm, writeFile } from "node:fs/promises";
-import { runTrendBacktest, trendStrategyDefaults, type TrendStrategyId } from "../src/backtest/trendBacktest";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { resolveParams, runTrendBacktest, trendStrategyDefaults, trendStrategyPresets, type TrendPresetId, type TrendStrategyId, type TrendMetrics } from "../src/backtest/trendBacktest";
+import { correlateSeries, type CorrelationRow, type DailyPoint } from "../src/backtest/strategyCorrelation";
 
+// Usage: bun scripts/run-trend-backtest.ts [all|<STRATEGY_ID>] [--preset baseline|optimized] [--no-correlation]
 const ids: TrendStrategyId[] = ["A_BREAKOUT_60", "B_LIMITUP_MIDCAP", "C_PULLBACK_MA10", "D_SIZE_RPS_ROTATION"];
-const arg = process.argv[2] ?? "all";
+const argv = process.argv.slice(2);
+const presetIdx = argv.indexOf("--preset");
+const preset = (presetIdx >= 0 ? argv[presetIdx + 1] : "baseline") as TrendPresetId;
+if (!(preset in trendStrategyPresets)) throw new Error("Unknown preset " + preset + "; expected " + Object.keys(trendStrategyPresets).join("|"));
+const arg = argv.filter((x, i) => !x.startsWith("--") && !(presetIdx >= 0 && i === presetIdx + 1))[0] ?? "all";
 const selected = arg === "all" ? ids : ids.filter(x => x === arg);
-if (!selected.length) throw new Error("Usage: bun scripts/run-trend-backtest.ts all|A_BREAKOUT_60|B_LIMITUP_MIDCAP|C_PULLBACK_MA10|D_SIZE_RPS_ROTATION");
-const outDir = "data/trend-backtest";
+if (!selected.length) throw new Error("Usage: bun scripts/run-trend-backtest.ts all|A_BREAKOUT_60|B_LIMITUP_MIDCAP|C_PULLBACK_MA10|D_SIZE_RPS_ROTATION [--preset baseline|optimized]");
+const withCorrelation = !argv.includes("--no-correlation");
+// Baseline keeps the historical output path; other presets get their own folder so both can be compared.
+const outDir = preset === "baseline" ? "data/trend-backtest" : "data/trend-backtest-" + preset;
+const curves = new Map<TrendStrategyId, DailyPoint[]>();
 await rm(outDir, { recursive: true, force: true });
 await mkdir(outDir, { recursive: true });
 const summary: Array<Record<string, unknown>> = [];
 for (const strategy of selected) {
   try {
-  const result = await runTrendBacktest(strategy);
+  const result = await runTrendBacktest(strategy, trendStrategyPresets[preset][strategy] ?? {});
+  curves.set(strategy, result.equityCurve.map(x => ({ tradeDate: x.tradeDate, ret: x.dailyReturn })));
   const jsonPath = outDir + "/" + strategy + ".json";
   await writeFile(jsonPath, JSON.stringify(result, null, 2) + "\n", "utf8");
   const csv = [
@@ -25,6 +35,7 @@ for (const strategy of selected) {
     "- As of: " + result.asOf,
     "- Data versions: " + (result.fieldVersions.join(", ") || "unknown"),
     "- Status: " + result.metrics.status,
+    "- Preset: " + preset + " — params: " + JSON.stringify(resolveParams(strategy, trendStrategyPresets[preset][strategy] ?? {})),
     "",
     "## Core metrics",
     "",
@@ -83,6 +94,67 @@ for (const strategy of selected) {
     console.error(strategy + ": " + status + " — " + message);
   }
 }
+// ---------- 打板 vs 趋势 相关性（验收项：互补性） ----------
+let correlation: { rows: CorrelationRow[]; sealDays: Record<string, number> } | { error: string } | null = null;
+if (withCorrelation && curves.size) {
+  try {
+    const [{ getSealStrengthBacktest }, { getSectorFirstSealBundle }] = await Promise.all([
+      import("../src/lib/services/strategySealStrength"), import("../src/lib/services/strategySectorFirstSeal")]);
+    const [seal, sector] = await Promise.all([getSealStrengthBacktest(), getSectorFirstSealBundle()]);
+    const toPts = (xs?: Array<{ tradeDate: string; returnPct: number }>) => (xs ?? []).map(x => ({ tradeDate: x.tradeDate, ret: x.returnPct / 100 }));
+    const shortLine: Array<[string, DailyPoint[]]> = [
+      ["封单强度Q4", toPts(seal.buckets[3]?.dailyReturns)], ["封单强度Q1", toPts(seal.buckets[0]?.dailyReturns)],
+      ["题材首封", toPts(sector.firstSeal.dailyReturns)], ["题材跟风", toPts(sector.followers.dailyReturns)],
+    ];
+    const rows: CorrelationRow[] = [];
+    for (const [trend, pts] of curves) {
+      const calendar = pts.map(p => p.tradeDate);
+      for (const [name, sp] of shortLine) rows.push(correlateSeries(trend, pts, name, sp, calendar));
+    }
+    correlation = { rows, sealDays: Object.fromEntries(shortLine.map(([n, sp]) => [n, sp.length])) };
+    const f = (x: number | null, d = 3) => x === null ? "N/A" : x.toFixed(d);
+    await writeFile(outDir + "/correlation.json", JSON.stringify(correlation, null, 2) + "\n", "utf8");
+    await writeFile(outDir + "/correlation.md", [
+      "# 打板 vs 趋势：相关性与回撤重合度", "",
+      "日收益口径：趋势=组合净值日收益（空仓为0）；打板=按T+1日期聚合的等权收盘溢价（无信号日为0）。回撤阈值 5%。", "",
+      "| 趋势 | 打板 | 交易日 | 同时有仓日 | Pearson(全) | Pearson(同时有仓) | Spearman | 回撤重合Jaccard | 趋势最差10%日打板均值 | 结论 |",
+      "|---|---|---:|---:|---:|---:|---:|---:|---:|---|",
+      ...rows.map(r => `| ${r.a} | ${r.b} | ${r.days} | ${r.activeDays} | ${f(r.pearsonAll)} | ${f(r.pearsonActive)} | ${f(r.spearmanAll)} | ${f(r.overlapJaccard)} | ${r.bOnAWorstDecileAvg === null ? "N/A" : (r.bOnAWorstDecileAvg * 100).toFixed(2) + "%"} | ${r.verdict} |`),
+      "",
+    ].join("\n"), "utf8");
+    console.log("correlation: " + rows.length + " pairs → " + outDir + "/correlation.md");
+  } catch (error) {
+    correlation = { error: error instanceof Error ? error.message : String(error) };
+    console.error("correlation: ERROR — " + correlation.error);
+  }
+}
+
+// ---------- 与基线对比（仅非 baseline 预设，且 data/trend-backtest/summary.json 存在时） ----------
+type CmpRow = { strategy: string; metric: string; baseline: number | null; candidate: number | null; change: string; flag: string };
+let comparison: CmpRow[] | null = null;
+if (preset !== "baseline") {
+  try {
+    const base = JSON.parse(await readFile("data/trend-backtest/summary.json", "utf8")) as { strategies: Array<{ strategy: string; metrics?: TrendMetrics }> };
+    const keys: Array<[keyof TrendMetrics, boolean]> = [["annualizedReturnPct", true], ["maxDrawdownPct", true], ["calmar", true], ["sharpe", true], ["winRatePct", true], ["profitLossRatio", true], ["turnoverPct", false], ["tradeCount", false]];
+    comparison = [];
+    for (const row of summary) {
+      const cand = row.metrics as TrendMetrics | undefined, b = base.strategies.find(x => x.strategy === row.strategy)?.metrics;
+      if (!cand || !b) continue;
+      for (const [k, higherBetter] of keys) {
+        const bv = b[k] as number | null, cv = cand[k] as number | null;
+        const change = bv === null || cv === null ? "N/A" : (cv - bv >= 0 ? "+" : "") + (cv - bv).toFixed(3);
+        const worse = bv !== null && cv !== null && higherBetter && (k === "calmar" ? (bv > 0 ? cv < bv * 0.9 : cv < bv - Math.abs(bv) * 0.1) : cv < bv);
+        comparison.push({ strategy: String(row.strategy), metric: String(k), baseline: bv, candidate: cv, change, flag: k === "calmar" && worse ? "Calmar 下降超 10%：必须解释或回退" : worse ? "变差" : "" });
+      }
+    }
+    await writeFile(outDir + "/compare-vs-baseline.md", ["# " + preset + " vs baseline", "", "| Strategy | Metric | Baseline | " + preset + " | Δ | Flag |", "|---|---|---:|---:|---:|---|",
+      ...comparison.map(r => `| ${r.strategy} | ${r.metric} | ${r.baseline ?? "N/A"} | ${r.candidate ?? "N/A"} | ${r.change} | ${r.flag} |`), ""].join("\n"), "utf8");
+    console.log("comparison → " + outDir + "/compare-vs-baseline.md");
+  } catch {
+    console.warn("comparison skipped: run the baseline first (bun run backtest:trend all) so data/trend-backtest/summary.json exists");
+  }
+}
+
 const completedCount = summary.filter(x => x.status === "OK" || x.status === "INSUFFICIENT_DATA").length;
 const failureCount = summary.length - completedCount;
 const allNotRun = summary.every(x => ["BLOCKED", "ERROR", "STRATEGY_NOT_IMPLEMENTED"].includes(String(x.status)));
@@ -91,5 +163,9 @@ await writeFile(outDir + "/summary.json", JSON.stringify({
   failureCount,
   strategies: summary,
   defaults: trendStrategyDefaults,
+  preset,
+  params: Object.fromEntries(selected.map(s => [s, resolveParams(s, trendStrategyPresets[preset][s] ?? {})])),
+  correlation,
+  comparison,
 }, null, 2) + "\n", "utf8");
 if (allNotRun) process.exitCode = 1;
