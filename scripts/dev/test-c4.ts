@@ -180,8 +180,9 @@ headline(6, "红线：无 migration/reset/drop、不连真实 PG、无 lock/tsco
     "package.json 新增 strategies:drill-c4 / strategies:test-c4");
   const branch = spawnSync("git", ["branch", "--show-current"], { cwd: ROOT, encoding: "utf8" });
   // V2.1 第 1 步在 feat/open-verdict-ui 上做前端整合，同样只跑离线演练、不连 PG。
+  // 移动止损前置统计在 analysis/trailing-stop-precheck 上跑离线演练，不改策略、不连 PG。
   // 沿用 6bd1dde「post-merge main 放宽」的先例，把合法分支追加进白名单。
-  check(["feat/strategies-precompute", "main", "feat/open-verdict-ui"].includes((branch.stdout ?? "").trim()),
+  check(["feat/strategies-precompute", "main", "feat/open-verdict-ui", "analysis/trailing-stop-precheck"].includes((branch.stdout ?? "").trim()),
     `当前分支在允许清单内（实际 ${(branch.stdout ?? "").trim() || "?"}）`);
   // 远端 main 的哈希由交付复核单独用 git ls-remote 确认（脚本不依赖网络）。
   console.log(`     evidence: changedFiles=${changed.length}: ${changed.join(", ")}`);
