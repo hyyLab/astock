@@ -85,7 +85,7 @@
 
 附加输出：`exposurePct`（有持仓天数占比）、`data_gap` 天数、不可成交次数、**退出原因分布**（每个 reason 的笔数/胜率/平均净收益）、逐笔明细 `TrendTrade[]`、日净值曲线。
 
-**分市场阶段**：按**信号日**的 `SentimentDaily.sentimentStage` 打标签（冰点/修复/升温/高潮/极强，阈值 20/40/60/80 来自 `src/lib/calc/sentiment.ts:44` `stageOf`）。每阶段输出 笔数 / 胜率 / 平均净收益 / 年化 / MDD；**每阶段 <20 笔标「样本不足」且不计算年化与 MDD**。缺失 stage 的日期单列 `UNLABELED`。
+**分市场阶段**：按**信号日**的 `SentimentDaily.sentimentStage` 打标签（冰点/修复/升温/高潮/极强，阈值 20/40/60/80 来自 `src/lib/calc/sentiment.ts` 的 `sentimentStage`（唯一权威））。每阶段输出 笔数 / 胜率 / 平均净收益 / 年化 / MDD；**每阶段 <20 笔标「样本不足」且不计算年化与 MDD**。缺失 stage 的日期单列 `UNLABELED`。
 
 **按市值分组**：`<50亿 / 50-100 / 100-300 / 300-500 / 500-800 / >800亿`（引擎 `metrics()` 已实现），每组给出 笔数 / 胜率 / 平均净收益，并补充组内 MDD 与 Calmar。
 
@@ -195,7 +195,7 @@
 | 1 | 连板晋级 `promotion` | 每档 N 板 → N+1 板 | 次日晋级成功 |
 | 2 | 首板封板时间 `firstBoardTime` | 10:30前 / 10:30-14:30 / 14:30后 | 次日晋级成 2 板 |
 | 3 | 反包 `rebound` | `isRebound` 涨停股 | 次日再涨停 |
-| 4 | 情绪温度分层 `sentimentTemp` | 低温<40 / 中温40-60 / 高温>60 | 次日「昨日涨停今日均涨」>0 |
+| 4 | 情绪温度分层 `sentimentTemp` | 冰点 / 修复 / 升温 / 高潮 / 极强（`sentimentStage` 五档） | 次日「昨日涨停今日均涨」>0 |
 
 `sealStrength`（封单相对强度，`strategySealStrength.ts`）与 `sectorFirstSeal`（题材首封，`strategySectorFirstSeal.ts`）属后续分支扩展，列为**附加对照第 5/6 类**，单列一表，不计入基准 4 个；若主控要求 6 类，按同样两层口径平铺即可。
 

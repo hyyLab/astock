@@ -3,7 +3,7 @@ import { fetchJson, pmap } from "@/lib/market/http";
 import { fetchDailyKline, fetchIndexKline } from "@/lib/market/tx";
 import { detectBarStatus, marketOf, limitUpPriceOf, limitDownPriceOf, limitPctOf } from "@/lib/market/rules";
 import { computeBoardChain } from "@/lib/calc/board";
-import { calcSentiment, sealRateOf, brokenRateOf } from "@/lib/calc/sentiment";
+import { calcSentiment, sealRateOf, brokenRateOf, SENTIMENT_STAGES } from "@/lib/calc/sentiment";
 import { buildConceptStats, buildThemeStats } from "@/lib/calc/concept";
 import { matchThemes } from "@/lib/calc/themeRules";
 
@@ -31,6 +31,18 @@ async function main(){
  // 目标最多取请求区间内最近220个交易日；正式写入前会清理整个请求区间的旧 BACKFILL 世代，避免滑窗遗留混代。
  const targetStart=Math.max(0,dates.length-220),target=dates.slice(targetStart),seed=dates.slice(Math.max(0,targetStart-20),targetStart),ruleDates=seed.concat(target);
  const ruleDateSet=new Set(ruleDates),ruleDateIndex=new Map(ruleDates.map((d,i)=>[d,i] as const));
+ // v2：用 DailyBarAll 全市场日线按 close > prevClose 重算每日涨跌家数，避免历史温度按剩余权重归一。
+ const upDownRows=await db.$queryRawUnsafe<Array<{d:string;up:number;down:number;flat:number}>>(
+  `WITH ordered AS (
+     SELECT "tradeDate", "close", lag("close") OVER (PARTITION BY "stockCode" ORDER BY "tradeDate") AS prev
+     FROM "DailyBarAll" WHERE "tradeDate" >= $1 AND "tradeDate" <= $2
+   )
+   SELECT "tradeDate" AS d,
+     count(*) FILTER (WHERE "close" > prev)::int AS up,
+     count(*) FILTER (WHERE "close" < prev)::int AS down,
+     count(*) FILTER (WHERE "close" = prev)::int AS flat
+   FROM ordered WHERE prev IS NOT NULL GROUP BY 1`, start, end);
+ const upDownByDate=new Map(upDownRows.map((r)=>[dateOnly(r.d),r]));
  const rosters=new Map<string,{zt:Set<string>;zb:Set<string>;dt:Set<string>}>();
  for(const d of ruleDates)rosters.set(d,{zt:new Set<string>(),zb:new Set<string>(),dt:new Set<string>()});
  console.log("[backfill] codes="+stocks.length+" target="+target[0]+".."+target[target.length-1]+" seed="+seed.length+" dry="+dry);
@@ -80,7 +92,7 @@ async function main(){
  const ztMap=new Map(ruleDates.map(d=>[d,rosters.get(d)!.zt] as const)),chain=computeBoardChain(ruleDates,ztMap,names),byCode=new Map(stocks.map(s=>[s.stockCode,s] as const));
  const pairAt=(code:string,date:string)=>{const bars=barsByCode.get(code)||[],i=barIndexByCode.get(code)?.get(date)??-1;return i>0?{bars,index:i,bar:bars[i],prev:bars[i-1]}:null;};
  const ds:any[]=[],lu:any[]=[],zb:any[]=[],dt:any[]=[],bh:any[]=[],sd:any[]=[],dm:any[]=[],dc:any[]=[],reg:any[]=[];
- const sentimentStages=["冰点","修复","升温","高潮","极强"] as const,regimeStages=["ICE","RECOVERY","WARMING","EUPHORIA","EXTREME"] as const;
+ const regimeStages=["ICE","RECOVERY","WARMING","EUPHORIA","EXTREME"] as const;
  for(const d of target){
   const r=rosters.get(d)!,states=chain.byDate.get(d) ?? new Map<string, import("@/lib/calc/board").BoardState>();
   const poolRows=[...[...r.zt].map(code=>({code,status:"limitUp" as const})),...[...r.zb].map(code=>({code,status:"broken" as const})),...[...r.dt].map(code=>({code,status:"limitDown" as const}))];
@@ -101,16 +113,17 @@ async function main(){
   const datePos=ruleDateIndex.get(d)??-1,prevDate=datePos>0?ruleDates[datePos-1]:undefined,prevCodes=prevDate?[...rosters.get(prevDate)!.zt]:[],prevReturns:number[]=[];
   for(const code of prevCodes){const pair=pairAt(code,d);if(pair)prevReturns.push((pair.bar.close/pair.prev.close-1)*100);}
   const yavg=prevReturns.length?round(prevReturns.reduce((a,b)=>a+b,0)/prevReturns.length):null,highest=Math.max(0,...[...states.values()].map(x=>x.boardCount));
-  const sent=calcSentiment({limitUpCount:r.zt.size,limitDownCount:r.dt.size,brokenCount:r.zb.size,highestBoard:highest,yesterdayLimitAvg:yavg,upCount:null,downCount:null});
-  const stageIndex=sentimentStages.indexOf(sent.stage as typeof sentimentStages[number]);
+  const ud=upDownByDate.get(d),upCount=ud?.up??0,downCount=ud?.down??0;
+  const sent=calcSentiment({limitUpCount:r.zt.size,limitDownCount:r.dt.size,brokenCount:r.zb.size,highestBoard:highest,yesterdayLimitAvg:yavg,upCount,downCount});
+  const stageIndex=SENTIMENT_STAGES.indexOf(sent.stage as typeof SENTIMENT_STAGES[number]);
   if(stageIndex<0)throw Error("Unknown calcSentiment stage: "+sent.stage);
   const regimeTag=regimeStages[stageIndex];if(!regimeTag)throw Error("No regime mapping for calcSentiment stage: "+sent.stage);
-  sd.push({tradeDate:d,limitUpCount:r.zt.size,limitDownCount:r.dt.size,brokenLimitCount:r.zb.size,sealRate:sealRateOf(r.zt.size,r.zb.size),brokenRate:brokenRateOf(r.zt.size,r.zb.size),highestBoard:highest,yesterdayLimitAvg:yavg,yesterdayCount:prevReturns.length,yesterdayRedCount:prevReturns.filter(x=>x>0).length,promotionDetails:JSON.stringify(chain.promotionsByDate.get(d)||[]),sentimentTemperature:sent.temperature,sentimentStage:sent.stage,upCount:null,downCount:null,rowOrigin:"BACKFILL",dataQuality:"MISSING",fieldVersion:"history-v2"});
+  sd.push({tradeDate:d,limitUpCount:r.zt.size,limitDownCount:r.dt.size,brokenLimitCount:r.zb.size,sealRate:sealRateOf(r.zt.size,r.zb.size),brokenRate:brokenRateOf(r.zt.size,r.zb.size),highestBoard:highest,yesterdayLimitAvg:yavg,yesterdayCount:prevReturns.length,yesterdayRedCount:prevReturns.filter(x=>x>0).length,promotionDetails:JSON.stringify(chain.promotionsByDate.get(d)||[]),sentimentTemperature:sent.temperature,sentimentStage:sent.stage,upCount,downCount,rowOrigin:"BACKFILL",dataQuality:"MISSING",fieldVersion:"history-v2"});
   const idx=index.bars.findIndex(b=>b.date===d),ib=index.bars[idx],ip=index.bars[idx-1];
   const sz=indexBar("399001",d),cy=indexBar("399006",d),kc=indexBar("000688",d),sz50=indexBar("000016",d),bz50=indexBar("899050",d),szcomp=indexBar("399106",d);
   const amount=(ib?.amount||0)+(szcomp?.amount||0);
   const pct=(code:string,b:any)=>{const p=indexPrev(code,d);return b&&p?round((b.close/p.close-1)*100):null;};
-  dm.push({tradeDate:d,shIndex:ib?.close??null,shChangePct:ip?round((ib.close/ip.close-1)*100):null,szIndex:sz?.close??null,szChangePct:pct("399001",sz),cyIndex:cy?.close??null,cyChangePct:pct("399006",cy),kcIndex:kc?.close??null,kcChangePct:pct("000688",kc),sz50Index:sz50?.close??null,sz50ChangePct:pct("000016",sz50),bz50Index:bz50?.close??null,bz50ChangePct:pct("899050",bz50),totalAmount:amount>0?round(amount/1e8):null,upCount:null,downCount:null,flatCount:null,limitUpCount:r.zt.size,limitDownCount:r.dt.size,brokenCount:r.zb.size,sealRate:sealRateOf(r.zt.size,r.zb.size),dataSource:"eastmoney-push2his+qq",rowOrigin:"BACKFILL",dataQuality:"MISSING",fieldVersion:"history-v2"});
+  dm.push({tradeDate:d,shIndex:ib?.close??null,shChangePct:ip?round((ib.close/ip.close-1)*100):null,szIndex:sz?.close??null,szChangePct:pct("399001",sz),cyIndex:cy?.close??null,cyChangePct:pct("399006",cy),kcIndex:kc?.close??null,kcChangePct:pct("000688",kc),sz50Index:sz50?.close??null,sz50ChangePct:pct("000016",sz50),bz50Index:bz50?.close??null,bz50ChangePct:pct("899050",bz50),totalAmount:amount>0?round(amount/1e8):null,upCount:ud?.up??null,downCount:ud?.down??null,flatCount:ud?.flat??null,limitUpCount:r.zt.size,limitDownCount:r.dt.size,brokenCount:r.zb.size,sealRate:sealRateOf(r.zt.size,r.zb.size),dataSource:"eastmoney-push2his+qq",rowOrigin:"BACKFILL",dataQuality:"MISSING",fieldVersion:"history-v2"});
   const inputs=[...r.zt].map(code=>{const s=byCode.get(code),pair=pairAt(code,d);return {stockCode:code,stockName:names.get(code)||code,industry:s?.industry||"",boardCount:states.get(code)?.boardCount||1,firstLimitTime:null,amount:pair?.bar.amount??null};});
   for(const c of buildConceptStats(inputs,[...r.zb].map(code=>({industry:byCode.get(code)?.industry||""}))))dc.push({tradeDate:d,...c,kind:"industry",rowOrigin:"BACKFILL",dataQuality:"MISSING",fieldVersion:"history-v2"});
   for(const t of buildThemeStats(inputs)){const o:any={...t};delete o.members;dc.push({tradeDate:d,...o,kind:"theme",members:JSON.stringify(t.members),rowOrigin:"BACKFILL",dataQuality:"MISSING",fieldVersion:"history-v2"});}

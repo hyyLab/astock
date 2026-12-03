@@ -6,6 +6,7 @@
 
 import { db as prisma } from "@/lib/db";
 import { getTomorrowCandidates, type TomorrowCandidate } from "@/lib/services/candidates";
+import { sentimentStage, SENTIMENT_STAGE_BOUNDARIES } from "@/lib/calc/sentiment";
 
 export interface BriefingSignal {
   stockCode: string;
@@ -34,7 +35,7 @@ export interface Briefing {
   temperaturePrev: number | null;
   temperatureDelta: number | null;
   temperatureHistory: { tradeDate: string; temperature: number; stage: string }[]; // 近 30 个交易日
-  stage: string; // 冰点/退潮/回暖/高潮
+  stage: string; // 冰点/修复/升温/高潮/极强（sentimentStage 唯一口径）
   stageAdvice: string;
   // 昨日涨停今日表现
   yesterdayLimitAvg: number | null;
@@ -50,24 +51,16 @@ export interface Briefing {
   candidates: TomorrowCandidate[];
 }
 
-// 情绪周期定位：用温度 + 温度变化方向
-function classifyStage(temp: number, delta: number | null): { stage: string; advice: string } {
-  if (temp < 25) {
-    return { stage: "冰点", advice: "情绪冰点，打板胜率最低，空仓等右侧信号；冰点后首日升温可试错首板。" };
+// 阶段由 sentimentStage 唯一决定；温度方向只是附加信息，不改变阶段本身。
+function stageAdvice(stage: string, delta: number | null): string {
+  const direction = delta === null ? "" : delta > 0 ? "，较昨日升温" : delta < 0 ? "，较昨日降温" : "，与昨日持平";
+  switch (stage) {
+    case "冰点": return `情绪冰点${direction}，打板胜率最低；仓位参考：观望或极轻仓。`;
+    case "修复": return `情绪修复${direction}，连板晋级率仍在低位；仓位参考：小仓试错低位板，不追高位。`;
+    case "升温": return `情绪升温${direction}，可观察 2-3 板；仓位参考：半仓以下。`;
+    case "高潮": return `情绪高潮${direction}，高位接力活跃但次日分歧风险上升；仓位参考：只做龙头，注意仓位。`;
+    default: return `情绪极强${direction}，情绪过热；仓位参考：逐步兑现，控制总仓。`;
   }
-  if (temp < 40) {
-    if (delta !== null && delta > 0) {
-      return { stage: "回暖", advice: "冰点回暖初期，可小仓试错首板/低位板，不打高位。" };
-    }
-    return { stage: "退潮", advice: "退潮期，连板晋级率低，管住手，只看不做。" };
-  }
-  if (temp < 60) {
-    if (delta !== null && delta > 0) {
-      return { stage: "升温", advice: "升温期，可参与 2-3 板，主战法（高温+高位板）未触发，半仓以下。" };
-    }
-    return { stage: "降温", advice: "高位降温，注意兑现，不打板，等下一轮冰点。" };
-  }
-  return { stage: "高潮", advice: "情绪高潮，主战法触发：可打 3 板以上高位票，但高潮次日谨防分歧，只做龙头。" };
 }
 
 export async function getBriefing(date?: string): Promise<Briefing | null> {
@@ -92,7 +85,8 @@ export async function getBriefing(date?: string): Promise<Briefing | null> {
   const temperature = sd.sentimentTemperature ?? 0;
   const temperaturePrev = sdPrev?.sentimentTemperature ?? null;
   const temperatureDelta = temperaturePrev !== null ? temperature - temperaturePrev : null;
-  const { stage, advice } = classifyStage(temperature, temperatureDelta);
+  const stage = sentimentStage(temperature);
+  const advice = stageAdvice(stage, temperatureDelta);
 
   // 指数
   const indices: { name: string; close: number; changePct: number }[] = [];
@@ -119,7 +113,7 @@ export async function getBriefing(date?: string): Promise<Briefing | null> {
     .map(([boardCount, e]) => ({ boardCount, count: e.count, names: e.names }));
 
   // 主战法：情绪高温(>=60) + 高位板(>=3)
-  const strategyActive = temperature >= 60;
+  const strategyActive = stage === "高潮" || stage === "极强";
   const highBoardToday = todayBh.filter((r) => r.boardCount >= 3 && !r.isBreak);
   const luTodayMap = new Map(luAll.filter((r) => r.tradeDate === tradeDate).map((r) => [r.stockCode, r]));
   const signals: BriefingSignal[] = highBoardToday
@@ -138,9 +132,9 @@ export async function getBriefing(date?: string): Promise<Briefing | null> {
     .sort((a, b) => b.boardCount - a.boardCount || (a.firstLimitTime ?? "").localeCompare(b.firstLimitTime ?? ""));
 
   const signalNote = !strategyActive
-    ? `今日情绪 ${temperature.toFixed(1)}° 未达 60°，主战法（高温+高位板）不触发，信号仅作观察，不建议出手。`
+    ? `今日情绪 ${temperature.toFixed(1)}° 未达高潮档（${SENTIMENT_STAGE_BOUNDARIES[3]}°），主战法（高温+高位板）不触发，信号仅作观察，不建议出手。`
     : signals.length
-      ? `主战法触发：情绪 ${temperature.toFixed(1)}° ≥ 60°，今日 ${signals.length} 只 3 板以上高位票为明日晋级候选，只做龙头，不追杂毛。`
+      ? `主战法触发：情绪 ${temperature.toFixed(1)}° 处于高潮/极强档（≥ ${SENTIMENT_STAGE_BOUNDARIES[3]}°），今日 ${signals.length} 只 3 板以上高位票为明日晋级候选，只做龙头，不追杂毛。`
       : `主战法触发但今日无 3 板以上高位票，无候选，休息。`;
 
   // 明日应对
@@ -184,7 +178,7 @@ export async function getBriefing(date?: string): Promise<Briefing | null> {
     temperature,
     temperaturePrev,
     temperatureDelta,
-    temperatureHistory: sdAll.slice(-30).map((d) => ({ tradeDate: d.tradeDate, temperature: d.sentimentTemperature ?? 0, stage: d.sentimentStage })),
+    temperatureHistory: sdAll.slice(-30).map((d) => ({ tradeDate: d.tradeDate, temperature: d.sentimentTemperature ?? 0, stage: sentimentStage(d.sentimentTemperature ?? 0) })),
     stage,
     stageAdvice: advice,
     yesterdayLimitAvg: sd.yesterdayLimitAvg,

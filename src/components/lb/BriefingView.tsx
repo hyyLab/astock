@@ -9,13 +9,22 @@ import { useEffect, useState } from "react";
 import { RefreshCw, FileText, Flame, TrendingUp, ListOrdered, CalendarClock, AlertTriangle, Crosshair } from "lucide-react";
 import type { Briefing } from "@/lib/services/briefing";
 import type { TomorrowCandidate } from "@/lib/services/candidates";
+import { SENTIMENT_STAGE_BOUNDARIES, SENTIMENT_STAGES } from "@/lib/calc/sentiment";
 
 function stageColor(stage: string): string {
-  if (stage === "高潮") return "bg-up";
-  if (stage === "升温" || stage === "回暖") return "bg-gold";
-  if (stage === "冰点") return "bg-dim";
-  return "bg-warn"; // 退潮 / 降温
+  if (stage === "高潮" || stage === "极强") return "bg-up";
+  if (stage === "升温") return "bg-gold";
+  if (stage === "修复") return "bg-warn";
+  return "bg-dim"; // 冰点
 }
+
+const STAGE_LEGEND = [
+  `<${SENTIMENT_STAGE_BOUNDARIES[0]}° ${SENTIMENT_STAGES[0]}`,
+  `${SENTIMENT_STAGE_BOUNDARIES[0]}-${SENTIMENT_STAGE_BOUNDARIES[1]}° ${SENTIMENT_STAGES[1]}`,
+  `${SENTIMENT_STAGE_BOUNDARIES[1]}-${SENTIMENT_STAGE_BOUNDARIES[2]}° ${SENTIMENT_STAGES[2]}`,
+  `${SENTIMENT_STAGE_BOUNDARIES[2]}-${SENTIMENT_STAGE_BOUNDARIES[3]}° ${SENTIMENT_STAGES[3]}`,
+  `≥${SENTIMENT_STAGE_BOUNDARIES[3]}° ${SENTIMENT_STAGES[4]}`,
+].join(" · ");
 
 function Stat({ label, value, tone }: { label: string; value: string; tone?: "up" | "down" | "dim" }) {
   const color = tone === "up" ? "text-up" : tone === "down" ? "text-down" : "text-dim";
@@ -147,7 +156,7 @@ export default function BriefingView() {
           <div className="flex items-end gap-[3px]" style={{ height: 64 }}>
             {data.temperatureHistory.map((h) => {
               const pct = Math.max(6, Math.min(100, h.temperature));
-              const color = h.temperature >= 60 ? "bg-up" : h.temperature >= 40 ? "bg-gold" : "bg-dim";
+              const color = stageColor(h.stage);
               return (
                 <div key={h.tradeDate} className="group relative flex-1" style={{ height: "100%" }} title={`${h.tradeDate}  ${h.temperature.toFixed(1)}° ${h.stage}`}>
                   <div className={`absolute bottom-0 w-full rounded-t ${color}`} style={{ height: `${pct}%` }} />
@@ -158,7 +167,7 @@ export default function BriefingView() {
           </div>
           <div className="mt-1 flex justify-between text-[10px] text-dim">
             <span>{data.temperatureHistory[0].tradeDate.slice(5)}</span>
-            <span>≥60° 高潮 · 40-60° 升温 · &lt;40° 冰点</span>
+            <span>{STAGE_LEGEND}</span>
             <span>{data.temperatureHistory[data.temperatureHistory.length - 1].tradeDate.slice(5)}</span>
           </div>
         </Card>

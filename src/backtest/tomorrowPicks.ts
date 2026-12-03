@@ -118,6 +118,10 @@ export interface TomorrowPicksResult {
     breadth: number | null;
     breadth5: number | null;
     sentimentStage: string | null;
+    /** 展示用：当前温度 / 前一日温度 / 较昨日变化，不参与任何 C2/C3 判定。 */
+    sentimentTemperature: number | null;
+    sentimentTemperaturePrev: number | null;
+    sentimentTemperatureDelta: number | null;
     limitUpCount: number | null;
     brokenRate: number | null;
     regime: "强" | "中性" | "弱";
@@ -511,6 +515,10 @@ export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions =
   const ctx: StrategySignalContext = { rows, hist, market: m ?? { tradeDate: date, limitUpCount: 0, brokenCount: 0, highestBoard: 0, breadthAboveMa20: 0, sentimentStage: null }, data, dayIndex: i, activeStocks: cov?.activeStocks ?? rows.length };
 
   const breadth5 = breadthAvg(data, i), breadth = m?.breadthAboveMa20 ?? NaN, stage = m?.sentimentStage ?? null;
+  const sentimentTemperature = m?.sentimentTemperature ?? null;
+  const sentimentTemperaturePrev = i > 0 ? (data.marketByDate.get(data.dates[i - 1])?.sentimentTemperature ?? null) : null;
+  const sentimentTemperatureDelta = sentimentTemperature !== null && sentimentTemperaturePrev !== null
+    ? sentimentTemperature - sentimentTemperaturePrev : null;
   const brokenRate = m ? m.brokenCount / Math.max(1, m.limitUpCount + m.brokenCount) : NaN;
   const weak = (Number.isFinite(breadth5) && breadth5 < 0.35) || stage === "冰点" || stage === "退潮";
   const strong = Number.isFinite(breadth5) && breadth5 >= 0.55 && !weak;
@@ -573,7 +581,7 @@ export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions =
 
   return {
     asOf: date, nextTradeDate, nextTradeDateSource: opts.nextTradeDate ? "override" : "inferred", preset,
-    market: { breadth: Number.isFinite(breadth) ? breadth : null, breadth5: Number.isFinite(breadth5) ? breadth5 : null, sentimentStage: stage, limitUpCount: m?.limitUpCount ?? null, brokenRate: Number.isFinite(brokenRate) ? brokenRate : null, regime, maxTotalPositionPct: maxTotal, advice },
+    market: { breadth: Number.isFinite(breadth) ? breadth : null, breadth5: Number.isFinite(breadth5) ? breadth5 : null, sentimentStage: stage, sentimentTemperature, sentimentTemperaturePrev, sentimentTemperatureDelta, limitUpCount: m?.limitUpCount ?? null, brokenRate: Number.isFinite(brokenRate) ? brokenRate : null, regime, maxTotalPositionPct: maxTotal, advice },
     picks, eventCandidates: opts.eventCandidates ?? [], eventCoverage: opts.eventCoverage ?? emptyEventCoverage(), summary,
     notes: [
       `选股 = 回测同一套 select() 条件（参数预设：${preset}）；回测成交口径为「T+1 开盘价买入」。`,

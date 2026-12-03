@@ -21,7 +21,7 @@ export interface TrendFeature extends TrendBar {
   closePos:number;
   isOneWord:boolean; isLimitUp:boolean; isLimitDown:boolean;
 }
-export interface MarketDay { tradeDate:string; limitUpCount:number; brokenCount:number; highestBoard:number; breadthAboveMa20:number; sentimentStage:string|null }
+export interface MarketDay { tradeDate:string; limitUpCount:number; brokenCount:number; highestBoard:number; breadthAboveMa20:number; sentimentStage:string|null; sentimentTemperature?:number|null }
 export interface CoverageDay {
   tradeDate:string; activeStocks:number; barStocks:number; capStocks:number; themeStocks:number;
   stageAvailable:boolean; barCoverage:number; capCoverage:number; dataGap:boolean;
@@ -397,7 +397,7 @@ export async function loadTrendData(opts:LoadTrendOptions={}):Promise<TrendDataS
    'SELECT "tradeDate","stockCode","open","high","low","close","volume","amount" FROM "DailyBarAll" WHERE "tradeDate" >= $1 AND "tradeDate" <= $2 ORDER BY "tradeDate","stockCode"',fromDate,toDate),
   db.stockBasic.findMany({select:{stockCode:true,stockName:true,listingDate:true,status:true}}),
   db.dailyStock.findMany({where:{tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,stockCode:true,floatMarketCap:true,fieldVersion:true}}),
-  db.sentimentDaily.findMany({where:{tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,highestBoard:true,sentimentStage:true}}),
+  db.sentimentDaily.findMany({where:{tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,highestBoard:true,sentimentStage:true,sentimentTemperature:true}}),
   db.limitUp.findMany({where:{tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,stockCode:true,boardCount:true,themes:true}}),
   db.dailyConcept.findMany({where:{kind:"theme",tradeDate:{gte:fromDate,lte:toDate}},select:{tradeDate:true,conceptName:true,limitUpCount:true,members:true}}),
  ]);
@@ -423,9 +423,9 @@ export async function loadTrendData(opts:LoadTrendOptions={}):Promise<TrendDataS
  const activeOn=(d:string)=>{if(!endDate)return active;let lo=0,hi=listedSorted.length;while(lo<hi){const m=(lo+hi)>>1;if(listedSorted[m]<=d)lo=m+1;else hi=m;}return lo;};
  const set=new Set(cal),valid=raw.filter(x=>set.has(x.tradeDate)&&x.status==="active"&&!x.isSt&&validBar(x));
  const barsAll=buildFeatures(valid),sent=new Map(sentiments.map(x=>[x.tradeDate,x]));
- const market=new Map<string,MarketDay>();for(const x of markets)if(set.has(x.tradeDate)){const s=sent.get(x.tradeDate);market.set(x.tradeDate,{tradeDate:x.tradeDate,limitUpCount:x.limitUpCount,brokenCount:x.brokenCount,highestBoard:s?.highestBoard??0,breadthAboveMa20:0,sentimentStage:s?.sentimentStage??null});}
+ const market=new Map<string,MarketDay>();for(const x of markets)if(set.has(x.tradeDate)){const s=sent.get(x.tradeDate);market.set(x.tradeDate,{tradeDate:x.tradeDate,limitUpCount:x.limitUpCount,brokenCount:x.brokenCount,highestBoard:s?.highestBoard??0,breadthAboveMa20:0,sentimentStage:s?.sentimentStage??null,sentimentTemperature:s?.sentimentTemperature??null});}
  // Days without a DailyMarket row (historical windows) still need a market record for the engine.
- for(const d of cal)if(!market.has(d)){const s=sent.get(d);market.set(d,{tradeDate:d,limitUpCount:0,brokenCount:0,highestBoard:s?.highestBoard??0,breadthAboveMa20:0,sentimentStage:s?.sentimentStage??null});}
+ for(const d of cal)if(!market.has(d)){const s=sent.get(d);market.set(d,{tradeDate:d,limitUpCount:0,brokenCount:0,highestBoard:s?.highestBoard??0,breadthAboveMa20:0,sentimentStage:s?.sentimentStage??null,sentimentTemperature:s?.sentimentTemperature??null});}
  for(const [d,rs] of barsAll){const m=market.get(d);if(m)m.breadthAboveMa20=rs.length?rs.filter(x=>x.close>x.ma20).length/rs.length:0;}
  const themes=new Map<string,Map<string,number>>();for(const x of limitUps){if(!set.has(x.tradeDate))continue;let ts:string[]=[];try{const parsed=x.themes?JSON.parse(x.themes):[];ts=Array.isArray(parsed)?parsed.filter((t):t is string=>typeof t==="string"):[];}catch{}const a=themes.get(x.tradeDate)||new Map<string,number>();for(const t of ts)a.set(t,(a.get(t)||0)+1);themes.set(x.tradeDate,a);}
  for(const x of concepts){if(!set.has(x.tradeDate))continue;const a=themes.get(x.tradeDate)||new Map<string,number>();if(!a.has(x.conceptName))a.set(x.conceptName,x.limitUpCount);themes.set(x.tradeDate,a);let members:Array<{code?:string;stockCode?:string}>=[];try{const parsed=x.members?JSON.parse(x.members):[];members=Array.isArray(parsed)?parsed.filter((m):m is {code?:string;stockCode?:string}=>!!m&&typeof m==="object"):[];}catch{}for(const member of members){const code=member.code||member.stockCode;if(!code)continue;const k=key(x.tradeDate,code),tags=stockThemes.get(k)||[];if(!tags.includes(x.conceptName))tags.push(x.conceptName);stockThemes.set(k,tags);}}

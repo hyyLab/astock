@@ -4,6 +4,7 @@
 // ============================================================
 
 import { db as prisma } from "@/lib/db";
+import { sentimentStage, SENTIMENT_STAGES } from "@/lib/calc/sentiment";
 import {
   getSealStrengthBacktest,
   type SealStrengthBacktest,
@@ -43,7 +44,7 @@ export interface ReboundStat {
 }
 
 export interface SentimentTempStat {
-  bucket: string; // "低温<40" "中温40-60" "高温>60"
+  bucket: string; // sentimentStage 五档：冰点 / 修复 / 升温 / 高潮 / 极强
   days: number;
   n: number;
   positiveDays: number;
@@ -228,20 +229,16 @@ export async function getStrategyBundle(): Promise<StrategyBundle> {
   };
 
   // 4) 情绪温度分层 -> 次日打板收益（昨日涨停今日均涨）
-  const tempGroups: { label: string; vals: number[] }[] = [
-    { label: "低温<40", vals: [] },
-    { label: "中温40-60", vals: [] },
-    { label: "高温>60", vals: [] },
-  ];
+  // v2：分桶统一走 sentimentStage（20/40/60/80），不再保留私有 40/60 切点。
+  const tempGroups: { label: string; vals: number[] }[] = SENTIMENT_STAGES.map((label) => ({ label, vals: [] }));
   for (let i = 0; i < sd.length - 1; i++) {
     const t = sd[i].sentimentTemperature;
     const nextAvg = sd[i + 1].yesterdayLimitAvg;
     // 空温度或非有限值不归入任何温度档，避免 null 被当作高温。
     if (t === null || t === undefined || !Number.isFinite(t)) continue;
     if (nextAvg === null || nextAvg === undefined || !Number.isFinite(nextAvg)) continue;
-    if (t < 40) tempGroups[0].vals.push(nextAvg);
-    else if (t < 60) tempGroups[1].vals.push(nextAvg);
-    else tempGroups[2].vals.push(nextAvg);
+    const label = sentimentStage(t);
+    tempGroups.find((g) => g.label === label)!.vals.push(nextAvg);
   }
   const sentimentTemp: SentimentTempStat[] = tempGroups.map((g) => {
     const positiveDays = g.vals.filter((value) => value > 0).length;
