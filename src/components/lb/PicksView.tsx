@@ -10,6 +10,7 @@ import { useEffect, useState } from "react";
 import { RefreshCw, Crosshair, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
 import type { TomorrowPicksResult, TomorrowPick, BuyPlan } from "@/backtest/tomorrowPicks";
 import OpenVerdictSection from "@/components/lb/OpenVerdictSection";
+import { sentimentStage } from "@/lib/calc/sentiment";
 
 const f2 = (x: number | null | undefined) => (x == null ? "—" : x.toFixed(2));
 const pct0 = (x: number | null | undefined) => (x == null ? "N/A" : (x * 100).toFixed(0) + "%");
@@ -191,6 +192,18 @@ export default function PicksView() {
     const plan = p.plans.find((x) => x.mode === "突破追涨" && x.trigger !== null && x.maxChase !== null);
     if (plan && !chaseByCode.has(p.stockCode)) chaseByCode.set(p.stockCode, plan);
   }
+  const temp = data.market.sentimentTemperature;
+  const prevTemp = data.market.sentimentTemperaturePrev;
+  const delta = data.market.sentimentTemperatureDelta;
+  const stageText = temp === null || !Number.isFinite(temp)
+    ? (data.market.sentimentStage ?? "N/A")
+    : sentimentStage(temp);
+  // 展示层仓位参考，纯文案：不回写 market，也不参与任何选股/判定计算。
+  const positionNote = stageText === "极强" ? "情绪极热，逐步兑现、控制总仓"
+    : stageText === "高潮" ? "情绪过热，注意仓位"
+      : stageText === "升温" ? "情绪升温，按计划控制节奏"
+        : stageText === "修复" ? "情绪修复，小仓试错为主"
+          : "情绪冰点，谨慎出手";
   return (
     <div className="space-y-3">
       {header}
@@ -198,10 +211,12 @@ export default function PicksView() {
         <div className="flex flex-wrap items-center gap-2 text-[12px]">
           <span className={`rounded px-2 py-0.5 text-[12px] font-medium ${regimeCls(data.market.regime)}`}>市场{data.market.regime}</span>
           <span>{data.nextTradeDate}{data.nextTradeDateSource === "inferred" ? "（推断）" : ""}（基于 {data.asOf} 收盘）</span>
-          <span className="text-dim">5日平均宽度 {pct0(data.market.breadth5)} · 今日 {pct0(data.market.breadth)} · 情绪 {data.market.sentimentStage ?? "N/A"} · 涨停 {data.market.limitUpCount ?? "N/A"} · 炸板率 {pct0(data.market.brokenRate)}</span>
+          <span className="text-dim">5日平均宽度 {pct0(data.market.breadth5)} · 今日 {pct0(data.market.breadth)} · 涨停 {data.market.limitUpCount ?? "N/A"} · 炸板率 {pct0(data.market.brokenRate)}</span>
+          <span>情绪温度 {temp === null ? "N/A" : f2(temp)}° · 阶段 {stageText} · 较昨日 {delta === null ? "N/A" : `${delta > 0 ? "+" : ""}${f2(delta)}°`}{prevTemp !== null ? `（昨日 ${f2(prevTemp)}°）` : ""}</span>
           <span className="ml-auto font-medium">总仓上限 {data.market.maxTotalPositionPct}%</span>
         </div>
         <div className="mt-1.5 text-[12px] leading-relaxed">{data.market.advice.map((a, i) => <div key={i}>· {a}</div>)}</div>
+        <div className="mt-1 text-[11px] text-dim">情绪仪表盘（仅展示，不参与判定）：{positionNote}</div>
       </section>
 
       {groups.map(({ s, picks }) => (

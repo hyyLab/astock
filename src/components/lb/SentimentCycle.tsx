@@ -5,14 +5,22 @@
 import type { ReviewBundle } from "./api";
 import { fmtPct, fmtRate, stageColor } from "./format";
 import { useIsDark } from "./theme";
+import { SENTIMENT_STAGE_BOUNDARIES, SENTIMENT_STAGES } from "@/lib/calc/sentiment";
 
-const SEGMENTS = [
-  { label: "冰点", from: 0, to: 20, color: "#2563eb", colorDark: "#5b8def" },
-  { label: "修复", from: 20, to: 40, color: "#0e9663", colorDark: "#0ecb81" },
-  { label: "升温", from: 40, to: 60, color: "#e8850c", colorDark: "#f5a623" },
-  { label: "高潮", from: 60, to: 80, color: "#d9352f", colorDark: "#f6465d" },
-  { label: "极强", from: 80, to: 100, color: "#b91c1c", colorDark: "#f87171" },
-];
+const SEGMENT_COLORS = [
+  { color: "#2563eb", colorDark: "#5b8def" },
+  { color: "#0e9663", colorDark: "#0ecb81" },
+  { color: "#e8850c", colorDark: "#f5a623" },
+  { color: "#d9352f", colorDark: "#f6465d" },
+  { color: "#b91c1c", colorDark: "#f87171" },
+] as const;
+const SEGMENTS = SENTIMENT_STAGES.map((label, i) => ({
+  label,
+  from: i === 0 ? 0 : SENTIMENT_STAGE_BOUNDARIES[i - 1],
+  to: i === SENTIMENT_STAGES.length - 1 ? 100 : SENTIMENT_STAGE_BOUNDARIES[i],
+  color: SEGMENT_COLORS[i].color,
+  colorDark: SEGMENT_COLORS[i].colorDark,
+}));
 
 function tempPos(t: number): number {
   return Math.min(100, Math.max(0, t));

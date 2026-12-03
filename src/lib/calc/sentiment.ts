@@ -41,12 +41,17 @@ export function brokenRateOf(limitUpCount: number, brokenCount: number): number 
   return denom > 0 ? brokenCount / denom : 0;
 }
 
-export function stageOf(t: number): string {
-  if (t < 20) return "冰点";
-  if (t < 40) return "修复";
-  if (t < 60) return "升温";
-  if (t < 80) return "高潮";
-  return "极强";
+/** 唯一权威的五档阶段定义：所有计算、统计、展示都引用这里。 */
+export const SENTIMENT_STAGES = ["冰点", "修复", "升温", "高潮", "极强"] as const;
+export const SENTIMENT_STAGE_BOUNDARIES = [20, 40, 60, 80] as const;
+
+export function sentimentStage(t: number): string {
+  const b = SENTIMENT_STAGE_BOUNDARIES;
+  if (t < b[0]) return SENTIMENT_STAGES[0];
+  if (t < b[1]) return SENTIMENT_STAGES[1];
+  if (t < b[2]) return SENTIMENT_STAGES[2];
+  if (t < b[3]) return SENTIMENT_STAGES[3];
+  return SENTIMENT_STAGES[4];
 }
 
 const clamp01 = (x: number) => Math.min(1, Math.max(0, x));
@@ -118,7 +123,7 @@ export function calcSentiment(inputs: SentimentInputs): SentimentResult {
 
   return {
     temperature: Math.round(temperature * 10) / 10,
-    stage: stageOf(temperature),
+    stage: sentimentStage(temperature),
     components,
     penalty: Math.round(penalty * 10) / 10,
   };

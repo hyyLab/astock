@@ -326,7 +326,7 @@ export default function StrategyView() {
         icon={<Flame className="h-3.5 w-3.5 text-warn" />}
         note={"口径：按当日情绪温度分层，统计次日昨日涨停股平均涨幅。正收益日比例附 Wilson 95% 区间；均值和档位比较仅作描述性观察。" + sentimentNote + "；n<20 的档位不作结论。"}
       >
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
           {data.sentimentTemp.map((t) => (
             <div key={t.bucket} className="rounded border border-border bg-subtle p-2 text-center">
               <div className="text-[11px] text-dim">{t.bucket}</div>
