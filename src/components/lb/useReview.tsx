@@ -2,6 +2,7 @@
 
 // 复盘数据 Hook：各视图共享的 bundle 加载 / 错误 / 重试逻辑
 import { useEffect, useState } from "react";
+import { RefreshCw } from "lucide-react";
 import { api, type ReviewBundle } from "./api";
 
 export function useReview(date?: string) {
@@ -43,6 +44,13 @@ export function useReview(date?: string) {
 export function LoadingState() {
   return (
     <div className="space-y-3">
+      {/* 可辨识的等待提示：骨架块是浅灰底上的白卡片，服务器响应慢（如 /api/picks
+          全市场计算阻塞主线程期间）时整页只有近隐形骨架，容易被当成白屏。
+          fix/page-blank：显式标注「数据加载中」，等待态与渲染故障可区分。 */}
+      <div className="flex items-center justify-center gap-2 py-1 text-[12px] text-dim">
+        <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+        <span>数据加载中…（服务器响应等待中，导航仍可点击）</span>
+      </div>
       <div className="h-10 w-full animate-pulse rounded bg-card" />
       <div className="h-16 w-full animate-pulse rounded bg-card" />
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
