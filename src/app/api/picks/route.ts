@@ -23,7 +23,7 @@ export async function GET(req: Request) {
       prisma.$queryRawUnsafe<Array<{ d: string | null }>>('SELECT MAX("tradeDate") AS d FROM "DailyBarAll"'),
       collectVersion(),
     ]);
-    const key = `picks:v2:${preset}:${latest[0]?.d ?? ""}:${version}:${next ?? ""}`;
+    const key = `picks:v4:${preset}:${latest[0]?.d ?? ""}:${version}:${next ?? ""}`;
     let pending = inFlight.get(key);
     if (!pending) {
       pending = cachedTtl(key, PICKS_TTL_MS, () => getTomorrowPicks({ preset, maxPerStrategy: 5, nextTradeDate: next }));
