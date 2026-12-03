@@ -2,6 +2,10 @@
  * Aggregate IntradaySnap into CSV daily bars and a reproducible quality report.
  * Run locally: bun scripts/aggregate-intraday-bars.ts
  * Optional: --start YYYY-MM-DD --end YYYY-MM-DD --out-dir PATH --reference-file PATH
+ *
+ * C2c 条款 24：本脚本【暂不】挂策略标脏钩子 —— 它把 IntradaySnap 聚合成独立
+ * CSV 报告，尚未确认 buildStrategyResponse 是否读取这些产物（待确认项）。
+ * 确认被策略读取后再补 flagStrategyDirtyForDates，避免制造无意义重算。
  */
 import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";

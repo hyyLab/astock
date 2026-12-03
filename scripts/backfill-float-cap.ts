@@ -16,6 +16,11 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { db } from "../src/lib/db";
 import { backfillStockHistory, capCoverageByMonth, defaultHttp, fillRecentDays, purgeCapRows, ThrottleError, type HttpJson } from "../src/lib/collector/floatCap";
+// C2c 条款 24：floatMarketCap 参与 buildStrategyResponse 输入（sealStrength），写完后标脏。
+// 钩子失败只记 ERROR，不改变本脚本 exitCode；由 C2b 对账两路收敛。
+import {
+  flagStrategyDirtyForDates, flagStrategyDirtyForRange,
+} from "../src/lib/services/strategyFixHook";
 
 const argv = process.argv.slice(2);
 const arg = (k: string, d?: string) => { const i = argv.indexOf(k); return i >= 0 ? argv[i + 1] : d; };
@@ -160,17 +165,35 @@ async function failures() {
   for (const [k, codes] of [...groups].sort((a, b) => b[1].length - a[1].length)) console.log(`  ${String(codes.length).padStart(5)} × ${k}   例：${codes.slice(0, 5).join(",")}`);
 }
 
+// C2c：本次运行真正改写的交易日（daily 用接口返回的 dates，history/purge 用真实交易日历区间）。
+// report / failures 是只读，不标脏；--dry-run 也不标脏。
+const touchedDates = new Set<string>();
+let touchedRange: [string, string] | null = null;
+
 async function main() {
   if (mode === "report") { const { start, end } = await range(); await report(start, end); }
-  else if (mode === "history") await history();
+  else if (mode === "history") {
+    const { start, end } = await range();
+    await history();
+    touchedRange = [start, end];
+  }
   else if (mode === "failures") await failures();
   else if (mode === "daily") {
-    const r = await fillRecentDays(http, { days: Number(arg("--days", "15")) || 15, today: arg("--today"), dryRun: flag("--dry-run") });
+    const dryRun = flag("--dry-run");
+    const r = await fillRecentDays(http, { days: Number(arg("--days", "15")) || 15, today: arg("--today"), dryRun });
     console.log(`[daily] dates ${r.dates[0] ?? "-"} ~ ${r.dates[r.dates.length - 1] ?? "-"}${r.snapshotDate ? "（" + r.snapshotDate + " 用快照）" : ""} inserted=${r.inserted} updated=${r.updated} noShares=${r.skippedNoShares}`);
+    if (!dryRun) for (const d of r.dates) touchedDates.add(d);
   } else if (mode === "purge") {
     const start = arg("--start"), end = arg("--end");
     if (!start || !end) throw new Error("purge needs explicit --start and --end");
     console.log(`[purge] deleted ${await purgeCapRows(start, end)} CAP_BACKFILL rows in ${start}~${end}`);
+    touchedRange = [start, end];
   } else throw new Error("unknown --mode " + mode);
 }
-main().then(() => process.exit(process.exitCode ?? 0)).catch((e) => { console.error("[backfill-float-cap]", e); process.exit(1); });
+main()
+  .then(async () => {
+    if (touchedRange) await flagStrategyDirtyForRange(touchedRange[0], touchedRange[1], "backfill-float-cap");
+    else if (touchedDates.size) await flagStrategyDirtyForDates([...touchedDates], "backfill-float-cap");
+    process.exit(process.exitCode ?? 0);
+  })
+  .catch((e) => { console.error("[backfill-float-cap]", e); process.exit(1); });

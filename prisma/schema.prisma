@@ -365,6 +365,69 @@ model CollectLog {
   message      String?
 }
 
+// ============================================================
+// Strategy precompute - PG task table + single worker + full JSONB snapshot
+//   Snapshot 是运行时缓存，不是回测档案：只存成功结果，30 天窗口清理。
+//   生命周期（PENDING/RUNNING/DONE/FAILED/SUPERSEDED）唯一归属 StrategyBuildJob。
+// ============================================================
+
+// 19. strategy_data_revision 数据修订水位（按交易日；禁止用全局 MAX(CollectLog.id) 判脏）
+model DataRevision {
+  tradeDate        String   @id
+  revision         Int      @default(0)
+  lastCollectLogId Int      @default(0) // 只用于 latestDate 的采集批次校验，历史日不据此 bump
+  dirty            Boolean  @default(false)
+  dirtyReason      String?
+  // 所有写入走原生 SQL 并显式 "updatedAt" = NOW()，不用 @updatedAt（它只在 Prisma Client 写入时生效）。
+  updatedAt        DateTime @default(now()) @db.Timestamptz(3)
+
+  @@index([dirty]) // 对账第①路：全表扫 dirty=true（分批 100/轮）
+}
+
+// 20. strategy_build_job 预计算任务（四元组唯一 = 任务合并点）
+model StrategyBuildJob {
+  id              Int       @id @default(autoincrement())
+  tradeDate       String
+  strategyVersion String
+  dataRevision    Int
+  schemaVersion   Int
+  status          String    @default("PENDING") // PENDING/RUNNING/DONE/FAILED/SUPERSEDED
+  attempts        Int       @default(0)
+  priority        Int       @default(1) // 0 最新交易日 / 1 近 20 日修正 / 2 历史限速
+  leaseToken      String?   // UUID fencing，发布 CAS 必须匹配
+  leaseExpiresAt  DateTime? @db.Timestamptz(3)
+  notBeforeAt     DateTime? @db.Timestamptz(3) // 仅创建 / gate-fail 时设置，对账 upsert 不覆盖
+  lastError       String?
+  reason          String?
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+  // 同 DataRevision：原生 SQL 显式维护，不依赖 @updatedAt。
+  updatedAt       DateTime  @default(now()) @db.Timestamptz(3)
+
+  @@unique([tradeDate, strategyVersion, dataRevision, schemaVersion])
+  @@index([status, priority, notBeforeAt, createdAt])
+  @@index([leaseExpiresAt])
+  @@index([tradeDate, status])
+}
+
+// 21. strategy_snapshot 全量成功结果（一行一个四元组；status 恒为 READY，行存在即可读）
+model StrategySnapshot {
+  id                  Int      @id @default(autoincrement())
+  tradeDate           String
+  strategyVersion     String
+  dataRevision        Int
+  schemaVersion       Int
+  status              String   @default("READY") // 只允许 READY；算失败不碰本表
+  payload             Json     @db.JsonB
+  rowCountFingerprint String   // 行数级一致性断言，不能发现「改值不改行数」；输入变化靠 revision
+  buildMs             Int
+  payloadBytes        Int
+  builtAt             DateTime @default(now()) @db.Timestamptz(3)
+
+  @@unique([tradeDate, strategyVersion, dataRevision, schemaVersion])
+  @@index([tradeDate, status, builtAt])
+  @@index([builtAt])
+}
+
 
 // ============================================================
 // Bayesian Shadow Period - PostgreSQL-native shadow telemetry

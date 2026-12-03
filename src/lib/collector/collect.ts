@@ -47,6 +47,14 @@ export interface CollectOptions {
 export interface CollectSummary {
   latestDate: string;
   tradeDates: string[];
+  /**
+   * C2b 采集钩子入参：本批次 CollectLog 的主键（事务内 create 后回填）。
+   * 禁止在下游用全局 MAX(CollectLog.id) 代替 —— 回填 / 跨日采集会抬高 MAX，
+   * 导致历史交易日被无辜 bump 重算（最终裁决条款 2）。
+   */
+  collectLogId: number;
+  /** 本次采集事务实际写入的交易日窗口；下游只对 latestDate 做批次校验与 revision bump。 */
+  affectedTradeDates: string[];
   stockCount: number;
   limitUpCount: number;
   brokenCount: number;
@@ -800,6 +808,8 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
   const summary: CollectSummary = {
     latestDate,
     tradeDates: windowDates,
+    collectLogId: 0, // 事务内 create 后回填（见下方）
+    affectedTradeDates: windowDates,
     stockCount: snapshot.length,
     limitUpCount: latestLu.length,
     brokenCount: latestBroken.length,
@@ -819,27 +829,35 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
     themeMerged,
     durationMs: Date.now() - startedAt,
   };
-  dbOps.push((tx) => tx.collectLog.create({
-    data: {
-      tradeDates: `${windowDates[0]}~${latestDate}`,
-      source: "eastmoney+qq",
-      stockCount: snapshot.length,
-      limitUpCount: summary.limitUpCount,
-      durationMs: summary.durationMs,
-      status: "success",
-      message: JSON.stringify({
-        broken: summary.brokenCount, highestBoard: summary.highestBoard,
-        mismatch: summary.boardMismatch,
-        stockNews: summary.stockNewsCount, stockNewsFetched: summary.stockNewsFetched,
-        evidenceStocks: summary.evidenceStocks,
-        themeMerged: summary.themeMerged,
-      }),
-    },
-  }));
+  // C2b：捕获本批次 id，供采集钩子做「只认本批次」校验（禁止全局 MAX(id)）。
+  // 仍在同一交互事务内，回滚时 id 不会被返回给调用方。
+  let createdCollectLogId = 0;
+  dbOps.push(async (tx) => {
+    const log = await tx.collectLog.create({
+      data: {
+        tradeDates: `${windowDates[0]}~${latestDate}`,
+        source: "eastmoney+qq",
+        stockCount: snapshot.length,
+        limitUpCount: summary.limitUpCount,
+        durationMs: summary.durationMs,
+        status: "success",
+        message: JSON.stringify({
+          broken: summary.brokenCount, highestBoard: summary.highestBoard,
+          mismatch: summary.boardMismatch,
+          stockNews: summary.stockNewsCount, stockNewsFetched: summary.stockNewsFetched,
+          evidenceStocks: summary.evidenceStocks,
+          themeMerged: summary.themeMerged,
+        }),
+      },
+    });
+    createdCollectLogId = Number(log.id);
+  });
   // 单一交互事务：8 表删写 + 新闻 + 爆量 + collectLog 全有全无；网络抓取与计算均已在事务外完成。
   await db.$transaction(async (tx) => {
     for (const op of dbOps) await op(tx);
   }, { timeout: 60000 });
+  // 事务已提交，CollectLog 行此刻才对其它连接可见；采集钩子只允许在返回之后调用。
+  summary.collectLogId = createdCollectLogId;
   // 验收清单成交额与数据库口径一致（指数官方口径）
   const latestMarketRow = marketRows.find((r) => r.tradeDate === latestDate);
   if (latestMarketRow && typeof latestMarketRow.totalAmount === "number") {

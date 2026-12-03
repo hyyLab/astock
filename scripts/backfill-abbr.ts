@@ -1,5 +1,9 @@
 // 一次性回填 StockBasic.nameAbbr（拼音首字母），并抽样自检
 // 运行：bun scripts/backfill-abbr.ts
+//
+// C2c 条款 24：本脚本【不】挂策略标脏钩子 —— nameAbbr 只是展示名拼音首字母，
+// 不参与 buildStrategyResponse / strategySealStrength 的任何输入，标脏会制造
+// 无意义的重算。若将来策略开始读取 nameAbbr，请在此补 flagStrategyDirtyForDates。
 import { db } from "@/lib/db";
 import { nameAbbrOf } from "@/lib/calc/pinyin";
 

@@ -38,6 +38,17 @@ export function cacheGetTtl<T>(key: string, ttlMs: number): T | null {
   return null;
 }
 
+/**
+ * C3 条款 4：PG 不可用时的「旧缓存」降级读取 —— 忽略 TTL，取该 key 最后一次
+ * 写入的成功结果。绝不回源、绝不触发现算（DB 挂时现算会继续打 DB）。
+ * 只有 freshly computed 的结果会写进缓存（见 strategyRead.ts），因此旧缓存
+ * 内容与目标 key 的 revision 一致，不会像 stale 快照那样污染目标 key。
+ */
+export function cacheGetAny<T>(key: string): T | null {
+  const hit = store.get(key);
+  return hit ? (hit.data as T) : null;
+}
+
 /** 读缓存或回源计算后写缓存（默认 TTL 60s） */
 export async function cached<T>(key: string, loader: () => Promise<T>): Promise<T> {
   const hit = cacheGet<T>(key);
