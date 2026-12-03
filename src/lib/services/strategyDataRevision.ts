@@ -19,7 +19,7 @@
 // ============================================================
 
 import {
-  DATA_GATE, PRIORITY, RECONCILE, SQL,
+  PRIORITY, RECONCILE, SQL,
   type CollectHookInput, type DirtyMarkInput, type ReconcileInput,
   type StrategyPrecomputeContract,
 } from "@/lib/services/strategyContract";
@@ -32,6 +32,7 @@ import {
 // 故在同一事务内先幂等建行，让所有日期都走 DO UPDATE 分支（revision+1、dirty=true）。
 // 该常量放在 C2cSql 是为了保持 C1 契约文件 strategyContract.ts 零改动。
 import { ENSURE_REVISION_ROWS } from "@/lib/services/strategyC2cSql";
+import { READ_LATEST_TRADE_DATE } from "@/lib/services/strategyReadSql";
 import { bjDateStr } from "@/lib/time/bj";
 import type { SqlRunner } from "@/lib/services/strategySqlRunner";
 import { prismaSqlRunner } from "@/lib/services/strategySqlRunner";
@@ -117,6 +118,10 @@ export interface StrategyPrecomputeDeps {
   log?: PrecomputeLog;
   /** 注入北京时间「今天」，便于离线测试；生产默认 bjDateStr()。 */
   todayBj?: () => string;
+  /**
+   * @deprecated 已不再向后展开：快照 = buildStrategyResponse() = 全历史统计、只按最新交易日读取，
+   * 任何日期的修正都只需要让「最新交易日」的 revision 前进。保留字段仅为兼容旧调用方。
+   */
   dirtyLookahead?: number;
 }
 
@@ -131,10 +136,6 @@ export interface StrategyPrecomputeApi extends StrategyPrecomputeContract {
 export function createStrategyPrecompute(deps: StrategyPrecomputeDeps): StrategyPrecomputeApi {
   const { runner, log = defaultLog } = deps;
   const today = deps.todayBj ?? bjDateStr;
-  const lookahead = deps.dirtyLookahead ?? (() => {
-    const env = Number(process.env[DATA_GATE.DIRTY_LOOKAHEAD_ENV]);
-    return Number.isInteger(env) && env > 0 ? env : DATA_GATE.DIRTY_FORWARD_TRADING_DAYS;
-  })();
 
   // ----------------------------------------------------------
   // 条款 16 + 2：采集事务提交后的轻量同步钩子
@@ -214,32 +215,40 @@ export function createStrategyPrecompute(deps: StrategyPrecomputeDeps): Strategy
   }
 
   // ----------------------------------------------------------
-  // 条款 18：批量标脏（函数实现；C2c 才把它挂到修正脚本）
+  // 标脏（修正脚本钩子）。
+  //
+  // 原实现（条款 18）对每个修正日期按交易日历向后展开 60 日、逐日 revision+1，再由对账为每个日期建 Job。
+  // 但快照内容是 buildStrategyResponse() 的全历史统计，worker 也只按「库内最新交易日」构建、API 只读最新日：
+  //   · 修正早于 60 个交易日的数据时，最新日不在展开窗口内 → 最新快照不失效，旧统计继续以 precomputed 返回；
+  //   · 窗口内的每个历史日期都会生成一次完整构建（import-daily-bars 全量标脏时可达上千次），结果全部相同。
+  // 现在：无论修正哪天，只让最新交易日 revision+1 并直接建一条 P0 任务（不等 17/21 点对账）。
   // ----------------------------------------------------------
   async function markStrategyDataDirty(input: DirtyMarkInput): Promise<void> {
-    // 先 Set 去重；同一日期连跑多次修正脚本不会重复展开。
     const unique = [...new Set(input.tradeDates.filter((d) => typeof d === "string" && d.length > 0))];
     if (unique.length === 0) return;
     try {
-      const expandedCount = await runner.transaction(async (tx) => {
-        const expanded = new Set<string>(unique);
-        // 向后传染：依赖 N 日窗口的策略，T 后续窗口内交易日一并标脏。
-        // 只读查询也在同一事务内，保证展开所依据的交易日历与批量更新一致。
-        for (const d of unique) {
-          const rows = await tx.query<{ tradeDate: string }>(SQL.FORWARD_TRADING_DATES, [d, lookahead]);
-          for (const r of rows) expanded.add(String(r.tradeDate));
-        }
-        const dates = [...expanded];
-        // 先确保行存在：新日期也会被 dirty=true 标记，不会被对账漏掉。
-        // 与下面的批量 UPDATE 同一事务，条款 18「事务内批量」不变。
-        await tx.execute(ENSURE_REVISION_ROWS, [dates]);
-        await tx.execute(SQL.MARK_DIRTY_BATCH, [dates, input.reason]);
-        return dates.length;
+      const out = await runner.transaction(async (tx) => {
+        const [latestRow] = await tx.query<{ tradeDate: string }>(READ_LATEST_TRADE_DATE);
+        const latest = latestRow ? String(latestRow.tradeDate) : "";
+        if (!latest) return null;
+        await tx.execute(ENSURE_REVISION_ROWS, [[latest]]);
+        await tx.execute(SQL.MARK_DIRTY_BATCH, [[latest], input.reason]);
+        const [rev] = await tx.query<{ revision: number }>(SQL.REVISION_CHECK, [latest]);
+        const k = currentStrategyKey(latest, Number(rev?.revision ?? 0));
+        const created = await tx.execute(SQL.UPSERT_JOB, [
+          k.tradeDate, k.strategyVersion, k.dataRevision, k.schemaVersion,
+          PRIORITY.LATEST, `dirty:${input.reason}`,
+        ]);
+        return { latest, revision: k.dataRevision, created };
       });
+      if (!out) {
+        log("warn", "markStrategyDataDirty: DailyMarket 无交易日，跳过", { reason: input.reason });
+        return;
+      }
       log("info", "data marked dirty", {
         reason: input.reason, inputDates: unique.length,
-        lookahead, expandedDates: expandedCount,
-        note: "未创建 Job，由对账两路收敛（C2c 修正脚本挂载本钩子）",
+        latestDate: out.latest, revision: out.revision, jobCreated: out.created,
+        note: "只 bump 最新交易日并直接建 P0 任务（快照为全历史统计，不再向后展开）",
       });
     } catch (e) {
       log("error", "markStrategyDataDirty failed", {

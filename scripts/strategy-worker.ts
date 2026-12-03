@@ -27,14 +27,21 @@ if (argv.includes("--help")) {
 
 async function prodDeps(): Promise<WorkerDeps> {
   // 动态加载：--self-test 时完全不触碰 @prisma/client / 业务查询模块。
-  const [{ prismaSqlRunner }, { buildStrategyResponse }] = await Promise.all([
+  const [{ prismaSqlRunner }, { buildStrategyResponse }, { READ_LATEST_TRADE_DATE }] = await Promise.all([
     import("../src/lib/services/strategySqlRunner"),
     import("../src/lib/services/strategyBuild"),
+    import("../src/lib/services/strategyReadSql"),
   ]);
+  const runner = prismaSqlRunner();
   return {
-    runner: prismaSqlRunner(),
-    // 沿用既有日期来源（库内最新交易日），不按 job.tradeDate 回溯计算。
+    runner,
+    // 沿用既有日期来源（库内最新交易日），不按 job.tradeDate 回溯计算；
+    // 因此非最新日的任务由 latestTradeDate 判 SUPERSEDED，不浪费一次全量构建。
     build: async () => buildStrategyResponse(),
+    latestTradeDate: async () => {
+      const [row] = await runner.query<{ tradeDate: string }>(READ_LATEST_TRADE_DATE);
+      return row ? String(row.tradeDate) : null;
+    },
   };
 }
 

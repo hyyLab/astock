@@ -16,7 +16,7 @@ import {
   COUNT_RECENT_JOBS_BY_REASON, LIST_TRADE_DATES, LIST_TRADE_DATES_IN_RANGE,
   TABLE_ROW_COUNTS, INVALIDATE_ALL_STATEMENTS,
 } from "../../src/lib/services/strategyC2cSql";
-import { READ_LATEST_TRADE_DATE } from "../../src/lib/services/strategyReadSql";
+import { READ_LATEST_TRADE_DATE, READ_STALE_PREVIOUS_DATE } from "../../src/lib/services/strategyReadSql";
 import type { SqlRunner } from "../../src/lib/services/strategySqlRunner";
 import type { WorkerDeps, WorkerLogLevel } from "../../src/lib/services/strategyWorker";
 
@@ -345,6 +345,16 @@ export class FakeStrategyDb {
         return Object.keys(s.dailyMarket).sort((a, b) => b.localeCompare(a))
           .slice(0, 1).map((tradeDate) => ({ tradeDate }));
 
+      case READ_STALE_PREVIOUS_DATE: {
+        const [td, schema, sv] = [String(p[0]), Number(p[1]), String(p[2])];
+        return s.snapshots
+          .filter((x) => x.tradeDate < td && x.schemaVersion === schema && x.status === "READY")
+          .sort((a, b) => b.tradeDate.localeCompare(a.tradeDate) ||
+            Number(b.strategyVersion === sv) - Number(a.strategyVersion === sv) ||
+            b.dataRevision - a.dataRevision || b.builtAt - a.builtAt)
+          .slice(0, 1)
+          .map((x) => ({ ...x }));
+      }
       case SQL.READ_CURRENT: {
         const [td, sv, rev, schema] = [String(p[0]), String(p[1]), Number(p[2]), Number(p[3])];
         return s.snapshots

@@ -33,6 +33,7 @@
     "strategies:test-c4": "bun scripts/dev/test-c4.ts",
     "strategies:cli": "bun scripts/strategy-cli.ts",
     "strategies:fixtures": "bun scripts/dev/fixtures-strategy-test.ts",
+    "strategies:test-review-fixes": "bun scripts/dev/test-review-fixes.ts",
     "perf:bench": "bun scripts/perf/bench-api.ts",
     "backtest:windows": "bun scripts/summarize-trend-windows.ts"
   },

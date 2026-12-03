@@ -8,8 +8,9 @@
 //      （生成独立 CSV 报告，待确认是否被策略读取）→ 本段只留注释，不挂钩
 //   ✅ seed-synthetic-db（开发环境）→ 不走标脏，直接全量失效
 //
-// 所有钩子「复用 C2b 的 markStrategyDataDirty 路径」（Set 去重 → 交易日历向后
-// 展开 60 日 → 事务内一条 unnest 批量 revision+1），不建 Job，由 C2b 对账收敛。
+// 所有钩子「复用 C2b 的 markStrategyDataDirty 路径」。2026-12-03 起该路径不再向后展开 60 日：
+// 快照是全历史统计、只按最新交易日读取，任何日期的修正都只让最新交易日 revision+1，
+// 并在同一事务直接建一条 P0 任务（不等 17/21 点对账）。传入的日期仍用于日志与去重。
 //
 // 钩子失败一律内部 catch + ERROR 日志，绝不改变原脚本的 exitCode：修正脚本
 // 的业务结果已经生效，预计算水位靠 17/21 点对账补偿即可。
@@ -49,7 +50,7 @@ export async function flagStrategyDirtyForDates(
   }
   try {
     await markStrategyDataDirty({ tradeDates: dates, reason });
-    console.info(`[strategy-fix-hook] ${reason}: 已标脏 ${dates.length} 个输入交易日（向后窗口由 C2b 展开）`);
+    console.info(`[strategy-fix-hook] ${reason}: ${dates.length} 个输入交易日 → 最新交易日 revision+1 并建任务`);
   } catch (e) {
     logError(`${reason} 标脏失败（对账会补偿）`, e);
   }

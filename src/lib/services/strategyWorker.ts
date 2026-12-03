@@ -30,7 +30,12 @@ export interface WorkerJobRow {
   dataRevision: number;
   schemaVersion: number;
   attempts: number;
+  /** CLAIM_JOB 是 SELECT *，生产环境一定有；测试桩可能缺省。 */
+  createdAt?: string | number | Date | null;
 }
+
+/** 门禁连续不就绪超过这个时长就判 FAILED，不再每 2 分钟无限重排。 */
+export const GATE_MAX_WAIT_MS = 24 * 60 * 60_000;
 
 export type WorkerOutcomeKind =
   | "NO_JOB" | "DONE" | "SUPERSEDED" | "GATE_SKIP" | "FAILED" | "CAS_REJECTED";
@@ -64,6 +69,12 @@ export interface WorkerDeps {
   /** 续租周期，测试可缩到几十毫秒证明续租确实发生。 */
   renewMs?: number;
   shouldStop?: () => boolean;
+  /**
+   * 库内最新交易日。build() 不按 job.tradeDate 回溯、永远算最新日，所以非最新日的任务
+   * 构建出来只是一份「挂在旧日期名下的最新结果」：直接 SUPERSEDED，不做构建。
+   * 不注入时（离线测试）保持旧行为。
+   */
+  latestTradeDate?: () => Promise<string | null>;
 }
 
 const defaultLog: WorkerLog = (level, msg, meta) => {
@@ -127,6 +138,21 @@ async function requeueOnGateFail(
   return await runner.execute(SQL.GATE_FAIL_REQUEUE, [job.id, `gate-skip: ${reason}`, leaseToken]);
 }
 
+function jobAgeMs(job: WorkerJobRow, nowMs: number): number | null {
+  if (job.createdAt === undefined || job.createdAt === null) return null;
+  const c = job.createdAt;
+  const t = c instanceof Date ? c.getTime() : typeof c === "number" ? c : Date.parse(String(c));
+  return Number.isFinite(t) ? nowMs - t : null;
+}
+
+async function supersedeNonLatest(
+  runner: SqlRunner, job: WorkerJobRow, leaseToken: string, latest: string,
+): Promise<number> {
+  return await runner.execute(SQL.PUBLISH_CAS_SUPERSEDED, [
+    job.id, leaseToken, `superseded: tradeDate ${job.tradeDate} is not latest ${latest}`,
+  ]);
+}
+
 async function markJobFailed(
   runner: SqlRunner, job: WorkerJobRow, leaseToken: string, message: string,
 ): Promise<number> {
@@ -179,6 +205,21 @@ async function processJob(deps: WorkerDeps, claimed: ClaimedJob): Promise<Worker
   const startedAt = now();
   const base: WorkerOutcome = { kind: "FAILED", jobId: job.id, tradeDate: job.tradeDate };
 
+  // ---------- ③ 只为最新交易日构建 ----------
+  if (deps.latestTradeDate) {
+    let latest: string | null = null;
+    try {
+      latest = await deps.latestTradeDate();
+    } catch (e) {
+      log("warn", "latest trade date query failed (continue as before)", { jobId: job.id, error: (e as Error).message });
+    }
+    if (latest && job.tradeDate !== latest) {
+      const n = await supersedeNonLatest(runner, job, leaseToken, latest);
+      log("info", "non-latest job superseded without build", { jobId: job.id, tradeDate: job.tradeDate, latest, affected: n });
+      return { ...base, kind: n === 1 ? "SUPERSEDED" : "CAS_REJECTED", elapsedMs: now() - startedAt };
+    }
+  }
+
   // ---------- ③ 门禁（事务外只读） ----------
   let gate: GateResult;
   try {
@@ -200,6 +241,14 @@ async function processJob(deps: WorkerDeps, claimed: ClaimedJob): Promise<Worker
     });
   }
   if (!gate.ready) {
+    const age = jobAgeMs(job, now());
+    if (age !== null && age > GATE_MAX_WAIT_MS) {
+      // GATE_FAIL_REQUEUE 每次把 attempts 退回 1，数据永远不齐的日期会无限重排；超时直接 FAILED。
+      const msg = `gate-timeout: ${gate.reason} (waited ${Math.round(age / 60_000)}min)`;
+      await markJobFailed(runner, job, leaseToken, msg);
+      log("error", "gate timeout → FAILED", { jobId: job.id, tradeDate: job.tradeDate, reason: gate.reason });
+      return { ...base, kind: "FAILED", gate, error: msg, elapsedMs: now() - startedAt };
+    }
     const n = await requeueOnGateFail(runner, job, leaseToken, gate.reason);
     if (n !== 1) log("warn", "gate-fail requeue affected 0 (lease lost)", { jobId: job.id });
     log("warn", "gate skip", {
@@ -272,8 +321,11 @@ async function processJob(deps: WorkerDeps, claimed: ClaimedJob): Promise<Worker
       fingerprint,
       buildMs,
     });
-    if (result === "CAS_REJECTED" || leaseLost) {
+    if (result === "CAS_REJECTED") {
       log("warn", "publish rejected (no Snapshot written)", { jobId: job.id, result, leaseLost });
+    } else if (leaseLost) {
+      // 续租曾失败但发布 CAS 仍通过（租约未真正过期）：快照已写入，只告警。
+      log("warn", "lease renewal failed earlier but publish CAS succeeded", { jobId: job.id, result });
     } else {
       log("info", "publish result", {
         jobId: job.id, tradeDate: job.tradeDate, result,
