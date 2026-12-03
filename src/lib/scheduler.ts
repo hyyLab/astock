@@ -9,6 +9,7 @@
 //   ③ 收盘数据缺口自愈：启动 20 秒后 + 每日 09:05 盘前各检查一次——
 //      库内最新交易日 < 最近应收盘交易日（进程曾被回收、定时点错过）
 //      → 补跑采集（幂等回补近 10 个交易日，次日发现也能补上）
+//      补跑失败只做 5 分钟退避、不锁死当日，之后的巡检/重启会继续补
 //      快讯同样在启动时立即补抓一次
 //
 // 说明：
@@ -47,7 +48,8 @@ interface SchedulerGlobal {
   __lbSchedulerState?: SchedulerJobsState;
   __lbSchedulerLastMinuteKey?: string;
   __lbSchedulerTimer?: ReturnType<typeof setInterval>;
-  __lbSchedulerGapCheckDate?: string; // 最近一次缺口补跑的北京日期（每日一次防抖，长假不空转）
+  __lbSchedulerGapCheckDate?: string; // 最近一次「成功」缺口补跑的北京日期（失败不写，保证可重试）
+  __lbSchedulerLastGapAttemptAt?: number; // 最近一次补跑尝试时间戳（失败后的最小退避，防同一进程狂转）
 }
 
 const g = globalThis as SchedulerGlobal;
@@ -99,35 +101,62 @@ async function runNewsJob(): Promise<void> {
   }
 }
 
-async function runCollectJob(reason: string): Promise<void> {
+/** 与 scripts/collect-daily.ts 对齐的有界重试延迟；采集已改为幂等，重试不会撞唯一键。 */
+const COLLECT_RETRY_DELAYS = [3000, 8000];
+const sleepMs = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * 采集任务：采集本身有界重试（P2002 / 网络抖动 / 事务超时），返回是否成功。
+ * 返回成败是缺口自愈的关键——gapCheck 只有拿到 true 才会锁死当日防抖。
+ * 采集事务提交后的钩子失败不判整轮失败（数据已入库，不应反复重跑）。
+ */
+async function runCollectJob(reason: string): Promise<boolean> {
   const st = state().collect;
   const t0 = Date.now();
   st.lastRunAt = new Date().toISOString();
   try {
-    const s = await runCollection({ backfillDays: 10 });
-    // 可选：采集后补最近 15 个交易日的全市场流通市值（采集会清掉窗口内的 CAP_BACKFILL 行）。失败不影响采集结果。
-    if (process.env.CAP_DAILY_FILL === "1") {
+    let s!: Awaited<ReturnType<typeof runCollection>>;
+    for (let attempt = 0; ; attempt++) {
       try {
-        const { fillRecentDays, defaultHttp } = await import("@/lib/collector/floatCap");
-        const r = await fillRecentDays(defaultHttp());
-        console.log(`[scheduler] 流通市值日增量：新增 ${r.inserted} 行，补市值 ${r.updated} 行（${r.dates[0] ?? "-"}~${r.dates[r.dates.length - 1] ?? "-"}）`);
+        s = await runCollection({ backfillDays: 10 });
+        break;
       } catch (e) {
-        console.warn("[scheduler] 流通市值日增量失败：", e instanceof Error ? e.message : e);
+        if (attempt >= COLLECT_RETRY_DELAYS.length) throw e;
+        console.warn(
+          `[scheduler] 采集第 ${attempt + 1} 次失败（${(e as Error).message}），${COLLECT_RETRY_DELAYS[attempt] / 1000}s 后重试`
+        );
+        await sleepMs(COLLECT_RETRY_DELAYS[attempt]);
       }
     }
-    clearDataCaches();
-    // C2b：采集事务已提交（CollectLog 此刻才可见），同步提交一条轻量 PENDING 任务。
-    // 钩子内部只做几条小 SQL 且自行 catch 失败（靠 17/21 点对账补偿），不重新引入挂起。
-    await submitCollectHookFromSummary(s, "scheduler");
-    // 盘中采样表只留最近 3 个交易日（事件留 30 天），随每日采集滚动清理
-    await pruneIntraday(3);
+    // 采集后的可选流程：任何一步失败都不改变「数据已入库」这一事实。
+    try {
+      // 可选：采集后补最近 15 个交易日的全市场流通市值（采集会清掉窗口内的 CAP_BACKFILL 行）。
+      if (process.env.CAP_DAILY_FILL === "1") {
+        try {
+          const { fillRecentDays, defaultHttp } = await import("@/lib/collector/floatCap");
+          const r = await fillRecentDays(defaultHttp());
+          console.log(`[scheduler] 流通市值日增量：新增 ${r.inserted} 行，补市值 ${r.updated} 行（${r.dates[0] ?? "-"}~${r.dates[r.dates.length - 1] ?? "-"}）`);
+        } catch (e) {
+          console.warn("[scheduler] 流通市值日增量失败：", e instanceof Error ? e.message : e);
+        }
+      }
+      clearDataCaches();
+      // C2b：采集事务已提交（CollectLog 此刻才可见），同步提交一条轻量 PENDING 任务。
+      await submitCollectHookFromSummary(s, "scheduler");
+      // 盘中采样表只留最近 3 个交易日（事件留 30 天），随每日采集滚动清理
+      await pruneIntraday(3);
+    } catch (e) {
+      console.warn("[scheduler] 采集后钩子失败（不影响已入库数据）:", e instanceof Error ? e.message : e);
+    }
     st.lastOk = true;
     st.lastError = null;
     console.log(`[scheduler] 自动采集完成（${reason}）：最新交易日 ${s.latestDate}，涨停 ${s.limitUpCount} 只，个股新闻 ${s.stockNewsCount} 条`);
+    return true;
   } catch (e) {
     st.lastOk = false;
     st.lastError = (e as Error).message;
     console.error(`[scheduler] 自动采集失败（${reason}）:`, (e as Error).message);
+    return false;
   } finally {
     st.lastDurationMs = Date.now() - t0;
     st.runs += 1;
@@ -146,16 +175,27 @@ function lastExpectedEodDate(): string {
   return bjDateStr(d);
 }
 
+/** 失败后同一进程内两次补跑尝试的最小间隔，避免反复重启/巡检时疯狂重跑。 */
+const GAP_RETRY_MIN_MS = 5 * 60_000;
+
 /**
  * 收盘数据缺口检测：库内最新交易日 < 最近应收盘交易日 → 补跑采集。
  * 覆盖场景：进程在 15:35 采集点被回收、整段时间宕机、次日才发现缺口。
- * 幂等（runCollection 可重跑回补近 10 日）；每日只补跑一次防抖
- * （法定节假日按工作日规则会认为有缺口，防抖避免长假每天空转）。
+ * 幂等（runCollection 可重跑回补近 10 日）。
+ *
+ * 修复「一次失败就放弃」：防抖标记原先在 runCollectJob 之前就写上，补跑抛
+ * P2002 并回滚后，当天后续所有 gapCheck（09:05 巡检 / 重启自检）都被直接 return，
+ * 缺口永远补不上。现在只有补跑真正成功才写当日标记；失败则保留缺口，
+ * 过了最小退避间隔后下一次巡检/重启会再次补跑。
  * 返回是否触发了补跑。
  */
 async function gapCheck(reason: string): Promise<boolean> {
   const today = bjDateStr();
-  if (g.__lbSchedulerGapCheckDate === today) return false; // 今天已补跑过
+  if (g.__lbSchedulerGapCheckDate === today) return false; // 今天已「成功」补跑过
+  const now = Date.now();
+  if (g.__lbSchedulerLastGapAttemptAt && now - g.__lbSchedulerLastGapAttemptAt < GAP_RETRY_MIN_MS) {
+    return false; // 上次尝试失败且未过退避窗口
+  }
   let expected: string;
   let latest: { tradeDate: string } | null;
   try {
@@ -177,8 +217,17 @@ async function gapCheck(reason: string): Promise<boolean> {
   console.log(
     `[scheduler] 收盘数据缺口（${reason}）：库内最新 ${latest?.tradeDate ?? "无"} < 应有 ${expected}，补跑采集`
   );
-  g.__lbSchedulerGapCheckDate = today;
-  await runCollectJob(`缺口补跑·${reason}`);
+  g.__lbSchedulerLastGapAttemptAt = now; // 成败都记，用于退避
+  const ok = await runCollectJob(`缺口补跑·${reason}`);
+  if (ok) {
+    g.__lbSchedulerGapCheckDate = today;
+    console.log(`[scheduler] 缺口补跑成功，${today} 不再重复补`);
+  } else {
+    // 关键：不写 __lbSchedulerGapCheckDate，缺口保留，下次巡检/重启可再补。
+    console.warn(
+      `[scheduler] 缺口补跑失败（${reason}）：缺口保留，${GAP_RETRY_MIN_MS / 60000} 分钟后的巡检/重启会再补（亦可由 15:35/17:35 定时点补上）`
+    );
+  }
   return true;
 }
 
@@ -310,7 +359,7 @@ export function getSchedulerStatus() {
       news: "每日 07:00–23:59 每 10 分钟",
       collect: "工作日 15:35 / 17:35（北京时间）",
       intraday: "交易时段每 2 分钟采样（09:20–11:36 ∪ 12:55–15:06）",
-      gapCheck: "收盘数据缺口自愈：启动自检 + 每日 09:05 盘前巡检（每日最多补跑一次）",
+      gapCheck: "收盘数据缺口自愈：启动自检 + 每日 09:05 盘前巡检（成功才锁当日；失败 5 分钟后/下次巡检继续补）",
       strategy: "策略预计算对账：每日 17:00 / 21:00 小时窗口（<date>:reconcile-17 / <date>:reconcile-21 幂等）",
     },
     jobs: state(),

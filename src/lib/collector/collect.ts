@@ -37,6 +37,7 @@ import { fetchStockNews, type StockNewsItem } from "@/lib/market/stockNews";
 import { pmap, sleep } from "@/lib/market/http";
 import { createHash } from "node:crypto";
 import { nameAbbrOf } from "@/lib/calc/pinyin";
+import { dedupeByTradeDateStockCode } from "./dedupe";
 
 export interface CollectOptions {
   backfillDays?: number; // 回补的交易日数量（默认10）
@@ -294,18 +295,33 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
   const dbOps: DbOp[] = [];
 
   // 7.2 清理旧数据（幂等）—— 所有表 tradeDate 统一为 YYYY-MM-DD 格式
+  //
+  // 重复行 / P2002 根因（2026-12-03 收盘数据缺失）：这里原来只删 rowOrigin="LIVE"
+  // （dailyStock 额外带 "CAP_BACKFILL"）的行。但 scripts/backfill-history.ts 的历史窗口重建
+  // 会在近 10 日窗口内写 rowOrigin="BACKFILL" 的行，占着 @@unique([tradeDate, stockCode])；
+  // 这些残留行没被清掉，本次 createMany 撞 P2002 → 整个 $transaction 回滚，8 张表 + CollectLog
+  // 全没写。不是数据源返回重复，也不是本次采集内部合并没去重（dailyStockRows 有
+  // seenStockDate、明细表有 uniq*），而是跨来源（BACKFILL vs LIVE）的残留行漏删。
+  //
+  // 修正：按「本次采集的 10 日窗口 × 本次会写入的股票」删除所有来源的旧行，不再按
+  // rowOrigin 白名单过滤。窗口外数据、非池内股票的 CAP_BACKFILL 市值行零影响
+  // （dailyStock 用 stockCode ∈ poolCodes 精确限定）；这是既有「先删后写」幂等逻辑的
+  // 修正，不是独立清库。池内股票的市值行采集后由日增量（CAP_DAILY_FILL=1）补回。
   const dateStrs = windowDates;
-  dbOps.push((tx) => tx.limitUp.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
-  dbOps.push((tx) => tx.brokenLimit.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
-  dbOps.push((tx) => tx.limitDown.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
-  // CAP_BACKFILL 行（scripts/backfill-float-cap.ts 为非池内股票补的全市场行）也在本窗口内一并清掉：
-  // 池内股票集合随窗口滚动变化，否则新进池的股票写入时会与之前补的行撞唯一键，整笔采集事务失败。
-  // 窗口内非池股票的市值由采集后的日增量（backfill-float-cap --mode daily / CAP_DAILY_FILL=1）补回。
-  dbOps.push((tx) => tx.dailyStock.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: { in: ["LIVE", "CAP_BACKFILL"] } } }));
-  dbOps.push((tx) => tx.boardHistory.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
-  dbOps.push((tx) => tx.dailyConcept.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
-  dbOps.push((tx) => tx.sentimentDaily.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
-  dbOps.push((tx) => tx.dailyMarket.deleteMany({ where: { tradeDate: { in: dateStrs }, rowOrigin: "LIVE" } }));
+  const poolStockCodes = [...poolCodes];
+  for (const batch of chunk(poolStockCodes, 400)) {
+    const scope = { tradeDate: { in: dateStrs }, stockCode: { in: batch } };
+    dbOps.push((tx) => tx.limitUp.deleteMany({ where: scope }));
+    dbOps.push((tx) => tx.brokenLimit.deleteMany({ where: scope }));
+    dbOps.push((tx) => tx.limitDown.deleteMany({ where: scope }));
+    dbOps.push((tx) => tx.dailyStock.deleteMany({ where: scope }));
+    dbOps.push((tx) => tx.boardHistory.deleteMany({ where: scope }));
+  }
+  // 聚合表：窗口内每天的行都由本次采集结果重写（含其它来源残留）
+  const dateScope = { tradeDate: { in: dateStrs } };
+  dbOps.push((tx) => tx.dailyConcept.deleteMany({ where: dateScope }));
+  dbOps.push((tx) => tx.sentimentDaily.deleteMany({ where: dateScope }));
+  dbOps.push((tx) => tx.dailyMarket.deleteMany({ where: dateScope }));
 
   // 7.3 每日行情明细（DailyStock，仅池内股票）
   interface DailyStockRow {
@@ -363,7 +379,13 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
       });
     }
   }
-  for (const batch of chunk(dailyStockRows, 400)) dbOps.push((tx) => tx.dailyStock.createMany({ data: batch }));
+  // createMany 前按 (tradeDate, stockCode) 硬去重：即使 seenStockDate 漏了也保证唯一。
+  const dedupedDailyStockRows = dedupeByTradeDateStockCode(dailyStockRows);
+  for (const batch of chunk(dedupedDailyStockRows, 400)) {
+    // skipDuplicates：最后一道保险（ON CONFLICT DO NOTHING）。7.2 已按窗口×股票清掉所有来源旧行，
+    // 这里再防任何并发/残留竞态让单条冲突回滚整个事务；不改 schema、不改数据口径，重复跑幂等。
+    dbOps.push((tx) => tx.dailyStock.createMany({ data: batch, skipDuplicates: true }));
+  }
 
   // 7.4 涨停 / 炸板 / 跌停明细 + 连板历史
   const limitUpRows: Prisma.LimitUpCreateManyInput[] = [];
@@ -573,10 +595,10 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
     );
   }
 
-  for (const batch of chunk(uniqLimitUp, 400)) dbOps.push((tx) => tx.limitUp.createMany({ data: batch }));
-  for (const batch of chunk(uniqBroken, 400)) dbOps.push((tx) => tx.brokenLimit.createMany({ data: batch }));
-  for (const batch of chunk(uniqDown, 400)) dbOps.push((tx) => tx.limitDown.createMany({ data: batch }));
-  for (const batch of chunk(uniqBoard, 400)) dbOps.push((tx) => tx.boardHistory.createMany({ data: batch }));
+  for (const batch of chunk(uniqLimitUp, 400)) dbOps.push((tx) => tx.limitUp.createMany({ data: batch, skipDuplicates: true }));
+  for (const batch of chunk(uniqBroken, 400)) dbOps.push((tx) => tx.brokenLimit.createMany({ data: batch, skipDuplicates: true }));
+  for (const batch of chunk(uniqDown, 400)) dbOps.push((tx) => tx.limitDown.createMany({ data: batch, skipDuplicates: true }));
+  for (const batch of chunk(uniqBoard, 400)) dbOps.push((tx) => tx.boardHistory.createMany({ data: batch, skipDuplicates: true }));
 
   // ---------- 7.4.5 爆量榜（含非涨停标的） ----------
   // 口径：正式=volumeRatioAt（当日成交量/前20日均量）≥2，与涨停池完全一致。
@@ -672,7 +694,7 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
   );
   // 仅清理并重写最新交易日（历史爆量保留，供 P2 爆量后表现统计）
   dbOps.push((tx) => tx.volumeSurge.deleteMany({ where: { tradeDate: latestDate } }));
-  for (const batch of chunk(surgeRows, 400)) dbOps.push((tx) => tx.volumeSurge.createMany({ data: batch }));
+  for (const batch of chunk(surgeRows, 400)) dbOps.push((tx) => tx.volumeSurge.createMany({ data: batch, skipDuplicates: true }));
 
   // 7.5 题材统计 + 情绪指标 + 市场汇总
   const indexByDate = new Map<string, Record<string, { close: number; pct: number }>>();
@@ -795,9 +817,9 @@ export async function runCollection(opts: CollectOptions = {}): Promise<CollectS
       dataSource: "eastmoney+qq",
     });
   }
-  for (const batch of chunk(conceptRows, 400)) dbOps.push((tx) => tx.dailyConcept.createMany({ data: batch }));
-  for (const batch of chunk(sentimentRows, 400)) dbOps.push((tx) => tx.sentimentDaily.createMany({ data: batch }));
-  dbOps.push((tx) => tx.dailyMarket.createMany({ data: marketRows }));
+  for (const batch of chunk(conceptRows, 400)) dbOps.push((tx) => tx.dailyConcept.createMany({ data: batch, skipDuplicates: true }));
+  for (const batch of chunk(sentimentRows, 400)) dbOps.push((tx) => tx.sentimentDaily.createMany({ data: batch, skipDuplicates: true }));
+  dbOps.push((tx) => tx.dailyMarket.createMany({ data: marketRows, skipDuplicates: true }));
 
   // ---------- 采集日志 ----------
   const latestStates = chain.byDate.get(latestDate)!;

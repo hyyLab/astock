@@ -187,7 +187,8 @@ headline(6, "红线：无 migration/reset/drop、不连真实 PG、无 lock/tsco
   // feat/sentiment-v2 and feat/auto-push: offline-only branches, same whitelist precedent.
   // fix/page-blank：2026-12-03 前端白屏最小修复分支（前端组件 + 文档，不碰 API/DB），沿用同一白名单前例。
   // feat/picks-worker：2026-12-03 /picks 冷启动计算移出请求线程（进程内队列 + 协作式让出），离线演练，同前例。
-  check(["feat/strategies-precompute", "main", "feat/open-verdict-ui", "fix/review-findings", "feat/sentiment-v2", "feat/auto-push", "fix/page-blank", "feat/picks-worker"].includes((branch.stdout ?? "").trim()),
+  // fix/collect-duplicate：2026-12-03 采集重复行修复分支，同样只跑离线验收、不连 PG。
+  check(["feat/strategies-precompute", "main", "feat/open-verdict-ui", "fix/review-findings", "feat/sentiment-v2", "feat/auto-push", "fix/page-blank", "feat/picks-worker", "fix/collect-duplicate"].includes((branch.stdout ?? "").trim()),
     `当前分支在允许清单内（实际 ${(branch.stdout ?? "").trim() || "?"}）`);
   // 远端 main 的哈希由交付复核单独用 git ls-remote 确认（脚本不依赖网络）。
   console.log(`     evidence: changedFiles=${changed.length}: ${changed.join(", ")}`);
