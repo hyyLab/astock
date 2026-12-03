@@ -17,7 +17,10 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 function isRetryable(e: unknown): boolean {
   const err = e as { code?: string; message?: string };
-  return err?.code === "P1008" || /database is locked|Socket timeout/i.test(err?.message ?? "");
+  // P2002 / 唯一约束冲突：collect.ts 已改为幂等写入（窗口内先删后写 + skipDuplicates），
+  // 重试能自愈；不再让一次事务回滚把当日收盘数据永久丢掉。
+  return err?.code === "P1008" || err?.code === "P2002" ||
+    /database is locked|Socket timeout|Unique constraint/i.test(err?.message ?? "");
 }
 
 console.log(`=== 连板复盘 · 每日采集（回补 ${days} 个交易日）===\n`);

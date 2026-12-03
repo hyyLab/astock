@@ -81,6 +81,25 @@ function normalizeRankRow(r: RawRankRow): TxRankRow | null {
 }
 
 /**
+ * 按 code 去重全市场快照，保留首次出现的有效行。
+ *
+ * 按价格降序 + offset 分页：翻页期间行情仍在变动（或网关各页缓存不一致），
+ * 排序会漂移，同一只股票可能出现在相邻两页。collect.ts 原先只用 Map 做 byCode
+ * 查询，数组本身仍含重复行，涨跌家数/成交额统计与 stockBasic upsert 会重复消费。
+ * 导出以便离线验收直接注入重复页测试。
+ */
+export function dedupeRankRows(rows: TxRankRow[]): TxRankRow[] {
+  const seen = new Set<string>();
+  const out: TxRankRow[] = [];
+  for (const r of rows) {
+    if (!r || !(r.price > 0) || seen.has(r.code)) continue;
+    seen.add(r.code);
+    out.push(r);
+  }
+  return out;
+}
+
+/**
  * 拉取全部沪深 A 股快照（约4600只，200只/页分页）
  * sort_type=price 保证分页参数无副作用；total 字段控制翻页终点
  */
@@ -95,7 +114,8 @@ export async function fetchAllStockSnapshot(pageSize = 200): Promise<TxRankRow[]
       data?: { rank_list?: RawRankRow[]; total?: number };
     }>(url, { referer: "https://gu.qq.com/", timeoutMs: 15000 });
     const list = json?.data?.rank_list ?? [];
-    total = json?.data?.total ?? 0;
+    // total 只在首屏读取：后续页的 total 若因行情变动抖动变小，会提前终止翻页漏股票。
+    if (total === Infinity) total = json?.data?.total ?? 0;
     for (const raw of list) {
       const row = normalizeRankRow(raw);
       if (row && row.price > 0) all.push(row);
@@ -103,7 +123,7 @@ export async function fetchAllStockSnapshot(pageSize = 200): Promise<TxRankRow[]
     offset += pageSize;
     if (list.length === 0) break;
   }
-  return all;
+  return dedupeRankRows(all);
 }
 
 // ---------- 历史 K 线 ----------
