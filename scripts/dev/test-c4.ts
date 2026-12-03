@@ -66,7 +66,7 @@ headline(2, "5 项故障演练：逐项 PASS/FAIL（drill-c4.ts --all）");
   };
   const counts: Record<number, number> = {};
   for (let id = 1; id <= 5; id++) {
-    const m = new RegExp(`DRILL_${id}_RESULT: PASS \\((\\d+) PASS, 0 FAIL, computeCalls=(\\d+)\\)`).exec(r.out);
+    const m = new RegExp(`DRILL_${id}_RESULT: PASS \\(\\d+) PASS, 0 FAIL, computeCalls=(\\d+)\\)`).exec(r.out);
     check(!!m, `演练 ${id}. ${titles[id]} → PASS${m ? `（${m[1]} checks, computeCalls=${m[2]}）` : ""}`);
     if (m) counts[id] = Number(m[2]);
   }
@@ -183,7 +183,8 @@ headline(6, "红线：无 migration/reset/drop、不连真实 PG、无 lock/tsco
   // 沿用 6bd1dde「post-merge main 放宽」的先例，把合法分支追加进白名单。
   // fix/review-findings：2026-12-03 评审修复分支，同样只跑离线演练、不连 PG。
   // feat/sentiment-v2 and feat/auto-push: offline-only branches, same whitelist precedent.
-  check(["feat/strategies-precompute", "main", "feat/open-verdict-ui", "fix/review-findings", "feat/sentiment-v2", "feat/auto-push"].includes((branch.stdout ?? "").trim()),
+  // fix/page-blank：2026-12-03 前端白屏最小修复分支（前端组件 + 文档，不碰 API/DB），沿用同一白名单前例。
+  check(["feat/strategies-precompute", "main", "feat/open-verdict-ui", "fix/review-findings", "feat/sentiment-v2", "feat/auto-push", "fix/page-blank"].includes((branch.stdout ?? "").trim()),
     `当前分支在允许清单内（实际 ${(branch.stdout ?? "").trim() || "?"}）`);
   // 远端 main 的哈希由交付复核单独用 git ls-remote 确认（脚本不依赖网络）。
   console.log(`     evidence: changedFiles=${changed.length}: ${changed.join(", ")}`);

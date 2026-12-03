@@ -34,6 +34,7 @@ import UsMarketView from "@/components/lb/UsMarketView";
 import StrategyView from "@/components/lb/StrategyView";
 import BriefingView from "@/components/lb/BriefingView";
 import PicksView from "@/components/lb/PicksView";
+import ViewErrorBoundary from "@/components/lb/ViewErrorBoundary";
 
 export default function Home() {
   const [route, setRoute] = useState<Route>({ view: "today" });
@@ -50,6 +51,9 @@ export default function Home() {
       <Header route={route} />
 
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-3 py-4 md:px-6 md:py-5">
+        {/* 视图级错误边界：任一视图渲染抛错只降级当前视图，不再整树卸载白屏；
+            key=route.view 保证导航时重挂、错误态自动清零（fix/page-blank） */}
+        <ViewErrorBoundary key={route.view}>
         {route.view === "today" && <ReviewView key={route.date ?? ""} initialDate={route.date} />}
         {route.view === "stock" && route.code && <StockView code={route.code} />}
         {route.view === "ladder" && <LadderView />}
@@ -64,6 +68,7 @@ export default function Home() {
         {route.view === "picks" && <PicksView />}
         {route.view === "dragon" && <DragonView />}
         {route.view === "stocks" && <StocksView />}
+        </ViewErrorBoundary>
       </main>
 
       <footer className="mt-auto border-t border-border bg-card">
