@@ -1,5 +1,6 @@
 import { db } from "@/lib/db";
 import { loadThemeSnapshots, themeResolver } from "@/lib/collector/themeUniverse";
+import { limitPriceOf } from "@/lib/market/rules";
 
 export type TrendStrategyId = "A_BREAKOUT_60" | "B_LIMITUP_MIDCAP" | "C_PULLBACK_MA10" | "D_SIZE_RPS_ROTATION";
 type Params = Record<string, number>;
@@ -146,7 +147,7 @@ function limitRate(code:string,name:string){const digits=code.replace(/\D/g,"");
  */
 function atLimit(close:number,prev:number,rate:number,dir:1|-1){
  if(!(prev>0)||!(close>0))return false;
- const px=Math.round((prev*(1+dir*rate)+Number.EPSILON)*100)/100;
+ const px=limitPriceOf(prev,rate,dir);
  if(Math.abs(close-px)<.005+1e-9)return true;
  return dir*(close/prev-1)>=rate-Math.max(.001,.005/prev);
 }

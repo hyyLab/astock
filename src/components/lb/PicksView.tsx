@@ -138,8 +138,6 @@ function EventCandidateCard({ c, defaultOpen, buyPlan }: {
       {c.c2Plan && c.c2Plan.status === "READY" && (
         <OpenVerdictSection
           c2Plan={c.c2Plan}
-          sigma={c.sigma}
-          atr14={c.atr14}
           buyPlan={buyPlan ?? null}
           defaultOpen={defaultOpen}
         />
@@ -220,7 +218,7 @@ export default function PicksView() {
       <section className="space-y-1.5">
         <header className="flex flex-wrap items-baseline gap-2 text-[13px] font-medium">涨停/触板事件补充候选<span className="text-[11px] font-normal text-dim">独立于趋势 A/C/D；C1 V2.1 封板质量分级</span></header>
         <div className="rounded border border-border bg-card px-3 py-2 text-[11px] text-dim">
-          C1 覆盖：候选 {data.eventCoverage.candidateCount} · sealRatio 直接可用 {data.eventCoverage.directAvailable} · 缺失 {data.eventCoverage.directMissing}
+          C1 覆盖：候选 {data.eventCoverage.candidateCount}（当日封板 {data.eventCoverage.sealedCandidateCount ?? "—"}，以下按当日封板统计）· sealRatio 直接可用 {data.eventCoverage.directAvailable} · 缺失 {data.eventCoverage.directMissing}
           （覆盖率 {(data.eventCoverage.directCoverageRate*100).toFixed(1)}% / 缺失率 {(data.eventCoverage.directMissingRate*100).toFixed(1)}%）
           · 代理启用 {data.eventCoverage.proxyActivated ? "是" : "否"} · 代理可用 {data.eventCoverage.proxyEligible} · 代理使用 {data.eventCoverage.proxyUsed} · 未解决 {data.eventCoverage.unresolved}
           <br />ATR14 可用 {data.eventCoverage.atrAvailable}/{data.eventCoverage.candidateCount} · σ 可用 {data.eventCoverage.sigmaAvailable}/{data.eventCoverage.candidateCount}

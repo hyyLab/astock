@@ -19,6 +19,7 @@ import { readFile } from "node:fs/promises";
 import { db } from "@/lib/db";
 import { scoreSealQualityBatch, calculateWilderAtr14, deriveSigma, type SealRatioCoverage } from "./limitUpPlaybookC1";
 import { buildC2Plan, isOneWordLimitUp, type C2Plan } from "./limitUpPlaybookC2";
+import { isAtLimitPrice, limitPriceOf } from "@/lib/market/rules";
 import {
   breadthAvg, buildHistUntil, histOf, loadTrendData, resolveParams, trendStrategyDefinitions, weekKey,
   type StrategySignalContext, type TrendDataSet, type TrendFeature, type TrendPresetId, type TrendStrategyId,
@@ -98,8 +99,13 @@ export interface LimitUpEventCandidate {
   skip: boolean; missingFactorCount: number; atr14: number | null; sigma: number | null;
   volumeRatio: number | null; isPromotion: boolean; isRebound: boolean; watchOnly: boolean; reasons: string[];
 }
+/**
+ * C1 覆盖率口径：SealRatioCoverage 各字段只统计「当日（recencyDays=0）封板」候选——
+ * 炸板行没有 sealAmount 字段、T-1 只供观察，混进来会把缺失率抬高并误触发代理规则。
+ * candidateCount / atr* / sigma* 仍按全部候选统计。
+ */
 export interface LimitUpEventCoverage extends SealRatioCoverage {
-  candidateCount: number; atrAvailable: number; atrMissing: number; sigmaAvailable: number; sigmaMissing: number;
+  candidateCount: number; sealedCandidateCount: number; atrAvailable: number; atrMissing: number; sigmaAvailable: number; sigmaMissing: number;
 }
 
 export interface TomorrowPicksResult {
@@ -353,7 +359,7 @@ function preferredOf(strategy: TrendStrategyId, plans: BuyPlan[], g: Geometry, w
 
 
 type LimitUpMetaRow = {
-  tradeDate: string; stockCode: string; stockName: string; firstLimitTime: string | null;
+  tradeDate: string; stockCode: string; stockName: string; firstLimitTime: string | null; lastLimitTime: string | null;
   openCount: number; sealAmount: number | null; amount: number | null; floatMarketCap: number | null;
   volumeRatio: number | null; boardCount: number; isPromotion: boolean; isRebound: boolean;
   themes: string | null; industry: string | null;
@@ -370,8 +376,28 @@ const parseEventThemes = (raw: string | null | undefined): string[] => {
 function emptyEventCoverage(): LimitUpEventCoverage {
   return { total: 0, directAvailable: 0, directMissing: 0, directCoverageRate: 0, directMissingRate: 0,
     proxyEligible: 0, proxyUsed: 0, unresolved: 0, proxyActivated: false,
-    candidateCount: 0, atrAvailable: 0, atrMissing: 0, sigmaAvailable: 0, sigmaMissing: 0 };
+    candidateCount: 0, sealedCandidateCount: 0, atrAvailable: 0, atrMissing: 0, sigmaAvailable: 0, sigmaMissing: 0 };
 }
+const ATR_WARMUP_BARS = 99;
+
+/** 代理口径满分 5、直接口径满分 6：排序按得分率，不直接比原始分。 */
+const c1Ratio = (c: { c1Score: number | null; c1MaxScore: number | null }) =>
+  c.c1Score === null || !c.c1MaxScore ? -1 : c.c1Score / c.c1MaxScore;
+
+/**
+ * collector 用日 K 补采的 LimitUp 行（collect.ts 规则法回补）没有涨停池明细：
+ * sealAmount / lastLimitTime 为空，openCount 写的是占位 0。占位 0 不能当成「零次开板」拿满分。
+ */
+function toSealQualityInput(stockCode: string, meta: LimitUpMetaRow | BrokenLimitMetaRow | null) {
+  const sealAmount = meta && "sealAmount" in meta ? meta.sealAmount : null;
+  const backfilled = !!meta && "lastLimitTime" in meta && sealAmount === null && meta.lastLimitTime === null && meta.openCount === 0;
+  return {
+    stockCode, sealAmount, floatMarketCap: meta?.floatMarketCap ?? null,
+    openCount: backfilled ? null : meta?.openCount ?? null,
+    firstSealTime: meta?.firstLimitTime ?? null, amount: meta?.amount ?? null,
+  };
+}
+
 function buildLimitUpEventCandidates(
   data: TrendDataSet, limitRows: LimitUpMetaRow[], brokenRows: BrokenLimitMetaRow[],
   industries: Map<string, string | null>,
@@ -390,23 +416,38 @@ function buildLimitUpEventCandidates(
       if (bar.isSt || bar.tradingAge < 5) continue;
       const prior = histOf(history, bar.stockCode), previous = prior[prior.length - 1];
       if (!previous || previous.close <= 0) continue;
-      const limitPrice = r2(previous.close * (1 + bar.limitRate));
-      const touched = bar.high >= limitPrice - 0.011, key = eventDate + "|" + bar.stockCode;
+      // DailyBarAll 是前复权序列：按整数分算理论涨停价，比对用 "adjusted" 口径（±1 分 + 相对下限），
+      // 不再用 −0.011 元的绝对容差（会把低价股差一档误判为触板）。涨停池 / 炸板池是事实来源，优先采信。
+      const limitPrice = limitPriceOf(previous.close, bar.limitRate, 1);
+      const touched = isAtLimitPrice(bar.high, previous.close, bar.limitRate, 1, "adjusted"), key = eventDate + "|" + bar.stockCode;
       const limitMeta = limitMap.get(key), brokenMeta = brokenMap.get(key);
       if (!touched && !limitMeta && !brokenMeta) continue;
-      const sealed = !!limitMeta || (!brokenMeta && bar.close >= limitPrice - 0.011);
+      const sealed = !!limitMeta || (!brokenMeta && isAtLimitPrice(bar.close, previous.close, bar.limitRate, 1, "adjusted"));
       const meta = limitMeta ?? brokenMeta ?? null;
       const themes = limitMeta ? parseEventThemes(limitMeta.themes) : (data.stockThemes.get(key) ?? []);
       const industry = meta?.industry ?? industries.get(bar.stockCode) ?? null;
-      const atr14 = calculateWilderAtr14([...prior.slice(-14), bar].map(x => ({high:x.high,low:x.low,close:x.close})));
+      // Wilder ATR14 需要足够预热：只给 15 根时没有平滑递推，结果等于 14 日 TR 简单均值。
+      // history 每只股票保留 120 根，这里取最近 99 根 + 当日。
+      const atr14 = calculateWilderAtr14([...prior.slice(-ATR_WARMUP_BARS), bar].map(x => ({high:x.high,low:x.low,close:x.close})));
       raw.push({bar,eventDate,previousClose:previous.close,limitPrice,meta,sealed,themes,industry,atr14,sigma:deriveSigma(atr14,bar.close)});
     }
   }
-  const scored = scoreSealQualityBatch(raw.map(({bar,meta}) => ({
-    stockCode:bar.stockCode, sealAmount:meta && "sealAmount" in meta ? meta.sealAmount : null,
-    floatMarketCap:meta?.floatMarketCap ?? null, openCount:meta?.openCount ?? null,
-    firstSealTime:meta?.firstLimitTime ?? null, amount:meta?.amount ?? null,
-  })));
+  // C1 按（事件日 × 封板/炸板）分批打分：>30% 缺失启用代理的规则只在同质批次内生效。
+  const groups = new Map<string, number[]>();
+  raw.forEach((x, i) => {
+    const g = `${x.eventDate}|${x.sealed ? "sealed" : "broken"}`;
+    const list = groups.get(g) ?? [];
+    list.push(i);
+    groups.set(g, list);
+  });
+  const results: ReturnType<typeof scoreSealQualityBatch>["results"] = new Array(raw.length);
+  let mainCoverage: SealRatioCoverage | null = null;
+  for (const [g, idx] of groups) {
+    const batch = scoreSealQualityBatch(idx.map((i) => toSealQualityInput(raw[i].bar.stockCode, raw[i].meta)));
+    batch.results.forEach((r, k) => { results[idx[k]] = r; });
+    if (g === `${currentDate}|sealed`) mainCoverage = batch.coverage;
+  }
+  const scored = { results, coverage: mainCoverage ?? scoreSealQualityBatch([]).coverage };
   const candidates = raw.map((x,i):LimitUpEventCandidate => {
     const q=scored.results[i], recencyDays=(x.eventDate===currentDate?0:1) as 0|1;
     const reasons=[
@@ -416,15 +457,15 @@ function buildLimitUpEventCandidates(
       q.skip?"C1 关键因子缺失，UNKNOWN/SKIP":`C1 ${q.grade}：${q.score}/${q.maxScore}`,
       x.sigma===null?"ATR14/σ 缺失":`Wilder ATR14 ${x.atr14!.toFixed(4)}；σ ${x.sigma.toFixed(4)}`,
     ];
-    const oneWordBoard = isOneWordLimitUp(x.bar.open,x.bar.low,x.previousClose,x.bar.limitRate);
-    const c2Plan = recencyDays===0 && x.sealed ? buildC2Plan({closeT:x.bar.close,lowT:x.bar.low,openT:x.bar.open,previousClose:x.previousClose,limitRate:x.bar.limitRate,sigma:x.sigma,atr14:x.atr14,grade:q.grade}) : null;
+    const oneWordBoard = isOneWordLimitUp(x.bar.open,x.bar.low,x.previousClose,x.bar.limitRate,"adjusted");
+    const c2Plan = recencyDays===0 && x.sealed ? buildC2Plan({closeT:x.bar.close,lowT:x.bar.low,openT:x.bar.open,previousClose:x.previousClose,limitRate:x.bar.limitRate,sigma:x.sigma,atr14:x.atr14,grade:q.grade,priceMode:"adjusted"}) : null;
     if(oneWordBoard) reasons.push("一字涨停：开盘价与最低价均等于理论涨停价（ε=0.001）");
     if(c2Plan?.status==="SKIP") reasons.push(...c2Plan.skipReasons.map(reason=>"C2 SKIP："+reason));
     return {
       stockCode:x.bar.stockCode,stockName:x.meta?.stockName??x.bar.stockName,eventDate:x.eventDate,recencyDays,
       eventKind:x.sealed?"封板":"炸板",close:x.bar.close,changePct:(x.bar.close/x.previousClose-1)*100,limitPrice:x.limitPrice,
       previousClose:x.previousClose,open:x.bar.open,low:x.bar.low,oneWordBoard,c2Plan,
-      themes:x.themes,industry:x.industry,firstSealTime:x.meta?.firstLimitTime??null,openCount:x.meta?.openCount??null,
+      themes:x.themes,industry:x.industry,firstSealTime:x.meta?.firstLimitTime??null,openCount:toSealQualityInput(x.bar.stockCode,x.meta).openCount,
       amount:x.meta?.amount??null,floatMarketCap:x.meta?.floatMarketCap??null,
       sealAmount:x.meta&&"sealAmount" in x.meta?x.meta.sealAmount:null,sealRatio:q.sealRatio,sealRatioSource:q.sealRatioSource,
       sealRatioScore:q.sealRatioScore,openCountScore:q.openCountScore,firstSealTimeScore:q.firstSealTimeScore,
@@ -434,8 +475,9 @@ function buildLimitUpEventCandidates(
       isRebound:!!(x.meta&&"isRebound" in x.meta&&x.meta.isRebound),
       watchOnly:recencyDays===1||q.skip||oneWordBoard||c2Plan?.status==="SKIP",reasons,
     };
-  }).sort((a,b)=>b.eventDate.localeCompare(a.eventDate)||(b.c1Score??-1)-(a.c1Score??-1)||a.stockCode.localeCompare(b.stockCode));
+  }).sort((a,b)=>b.eventDate.localeCompare(a.eventDate)||c1Ratio(b)-c1Ratio(a)||a.stockCode.localeCompare(b.stockCode));
   const coverage:LimitUpEventCoverage={...scored.coverage,candidateCount:raw.length,
+    sealedCandidateCount:raw.filter(x=>x.sealed&&x.eventDate===currentDate).length,
     atrAvailable:candidates.filter(x=>x.atr14!==null).length,atrMissing:candidates.filter(x=>x.atr14===null).length,
     sigmaAvailable:candidates.filter(x=>x.sigma!==null).length,sigmaMissing:candidates.filter(x=>x.sigma===null).length};
   return {candidates:candidates.slice(0,20),coverage};
@@ -572,7 +614,7 @@ export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStr
   if (latestIndex < 1) throw new Error("没有足够的完整交易日日线，无法生成涨停事件候选");
   const currentDate = data.dates[latestIndex], previousDate = data.dates[latestIndex - 1];
   const [limitRows, brokenRows] = await Promise.all([
-    db.$queryRaw<LimitUpMetaRow[]>`SELECT "tradeDate", "stockCode", "stockName", "firstLimitTime", "openCount",
+    db.$queryRaw<LimitUpMetaRow[]>`SELECT "tradeDate", "stockCode", "stockName", "firstLimitTime", "lastLimitTime", "openCount",
       "sealAmount", "amount", "floatMarketCap", "volumeRatio", "boardCount", "isPromotion", "isRebound", "themes", "industry"
       FROM "LimitUp" WHERE "tradeDate" IN (${currentDate}, ${previousDate})`,
     db.$queryRaw<BrokenLimitMetaRow[]>`SELECT "tradeDate", "stockCode", "stockName", "firstLimitTime", "openCount",

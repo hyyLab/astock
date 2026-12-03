@@ -3,8 +3,10 @@
 // ============================================================
 // V2.1 第 1 步 · T+1 9:25「开盘价判定」（纯前端，不新增 API / 不动数据库）
 //
-// 低吸：调用现成 evaluateC2Open(c2Plan, o, l, s, a)。
-//   l（当日最低价）在 9:25 时点尚不存在，按裁决用 open 暂代，UI 明确注明。
+// 低吸：调用 evaluateC2Open(c2Plan, open)。止损里的 low 是 T 日（涨停日）最低价，
+//   σ / ATR14 也取 T 日值，三者都已写进 c2Plan，9:25 只需要开盘价这一个输入。
+//   （此前按「T+1 当日最低价用 open 暂代」传参，会让 S = open×0.99，止损只比入场低 1%，
+//    二次 SKIP 几乎必然触发；与 C2 规格 S=max(entry×(1−1.5σ), low_T×0.99) 不符。）
 // 追涨：BuyPlan 的 trigger / maxChase，开盘价落入区间即显示「追涨」标记，
 //   与低吸判定并列。事件候选类型本身不含 BuyPlan，由 PicksView 按 stockCode
 //   从趋势候选 p.plans 里纯前端关联「突破追涨」计划传入（无后端改动）。
@@ -20,8 +22,6 @@ const f2 = (x: number | null | undefined) => (x == null ? "—" : x.toFixed(2));
 export interface OpenVerdictSectionProps {
   /** 当前 READY 的 C2 低吸计划（调用方保证 status==="READY"）。 */
   c2Plan: C2Plan;
-  sigma: number | null;
-  atr14: number | null;
   /** 同股票趋势候选已有的「突破追涨」BuyPlan（trigger / maxChase）。 */
   buyPlan?: BuyPlan | null;
   /** 后续自动拉取的 T+1 开盘价基准；本期只做手动输入，不传。 */
@@ -29,7 +29,7 @@ export interface OpenVerdictSectionProps {
 }
 
 export default function OpenVerdictSection({
-  c2Plan, sigma, atr14, buyPlan, defaultOpen,
+  c2Plan, buyPlan, defaultOpen,
 }: OpenVerdictSectionProps) {
   const inputId = useId();
   // 不写 useState<string> 泛型：沙盒里 react 被 ambient 通配声明成 any 时，
@@ -46,10 +46,7 @@ export default function OpenVerdictSection({
   // 自己返回 SKIP「T+1开盘价无效」，不在 UI 层提前吞掉。
   const hasInput = openText.trim() !== "" && Number.isFinite(o);
 
-  // 9:25 无当日最低价 → l 用 open 兜底；盘中拿到真实 low 后再由后续步骤更新。
-  const verdict: C2OpenEvaluation | null = hasInput
-    ? evaluateC2Open(c2Plan, o, o, sigma, atr14)
-    : null;
+  const verdict: C2OpenEvaluation | null = hasInput ? evaluateC2Open(c2Plan, o) : null;
 
   const trigger = buyPlan?.trigger ?? null;
   const maxChase = buyPlan?.maxChase ?? null;
@@ -125,7 +122,6 @@ export default function OpenVerdictSection({
         />
         {manualOverride && <span className="rounded bg-warn/10 px-1.5 py-0.5 text-warn">手动覆盖</span>}
       </div>
-      <div className="mt-0.5 text-dim">开盘时点以开盘价暂代最低价，盘中更新。</div>
       <div className="mt-1 flex flex-wrap items-center gap-2">{lowBuy}{chase}</div>
     </div>
   );

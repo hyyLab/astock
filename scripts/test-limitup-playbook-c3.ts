@@ -19,5 +19,13 @@ assert.equal(evaluateC3Execution(c4,[bar("T2",c4.panicFloor!,c4.panicFloor!+.1,c
 assert.equal(evaluateC3Execution(c2,[bar("T2",10.5,11.5,10.4,11)]).reason,"INTRADAY_TP");
 assert.equal(evaluateC3Execution(c2,[bar("T2",10.5,11.5,9.5,10)]).reason,"INTRADAY_SL_FIRST_PROXY");
 assert.equal(evaluateC3Execution(c3,[bar("T2",10,10.5,9.8,10.1)]).reason,"OPEN_BREAKEVEN");
+// 一字跌停在任何分支都卖不出：不得按开盘价记 OPEN_SL
+for(const plan of [c1,c2,c3]){const r=evaluateC3Execution(plan,[bar("T2",9.45,9.45,9.45,9.45)]);assert.equal(r.status,"QUEUED");assert.equal(r.reason,"ONE_WORD_DOWN_QUEUE");}
+const cfill=evaluateC3Execution(c1,[bar("T2",9.45,9.45,9.45,9.45),{...bar("T3",9.3,9.6,9.2,9.4,9.45),downQueueFilled:true,downQueueFillPrice:9.3}]);
+assert.equal(cfill.status,"EXITED");assert.equal(cfill.exitPrice,9.3);assert.equal(cfill.sampleGroup,"NOT_T2_CLOSE");
+// 非一字的跌停开盘（盘中打开过）仍按开盘止损
+assert.equal(evaluateC3Execution(c2,[bar("T2",9.45,9.8,9.45,9.6)]).reason,"OPEN_SL");
+// 涨停价按整数分比对：prevClose 1.15 的涨停价是 1.27
+assert.equal(buildC3Plan({entry:1.2,stopS:1.1,open1:1.2,close1:1.27,low1:1.18,atr14T1:.04,limitUp1:1.27}).branch,"CONTINUATION");
 const s=summarizeC3Executions([c1,c2,c3,c4],[ext]);assert.equal(s.extendedHoldSamples,1);
 console.log("C3 synthetic checks passed.");
