@@ -325,10 +325,14 @@ headline(10, "条款 13：调度器按小时窗口触发，不依赖精确分钟
 }
 
 // ------------------------------------------------------------
-headline(11, "条款 18：markStrategyDataDirty Set 去重 + 向后 60 日 + 事务内一条批量");
+headline(11, "标脏：只 bump 最新交易日 + 直接建 P0 任务（快照为全历史统计，不再向后展开 60 日）");
 {
+  // 2026-12-03 评审修复：原条款 18 对每个修正日期向后展开 60 日逐日 bump、由对账逐日建 Job。
+  // 但 worker 只按库内最新日构建、API 只读最新日、payload 是全历史统计：
+  //   早于 60 个交易日的修正不会让最新快照失效；窗口内每个历史日期都会触发一次相同的全量构建。
+  // 新语义：无论修正哪天，只让最新交易日 revision+1，并在同一事务直接建一条 P0 任务。
+  // 断言条数保持 8 条（上游 test-c3/test-c4 固定校验 C2b = 71 PASS）。
   const { db, logs, api } = harness({ dirtyLookahead: 60 });
-  // 交易日历：从 2026-09-01 起 100 个「日期」（简单递推，字典序可比）
   const calendar: string[] = [];
   const base = Date.parse("2026-09-01T00:00:00Z");
   for (let i = 0; i < 100; i++) calendar.push(new Date(base + i * 86_400_000).toISOString().slice(0, 10));
@@ -336,27 +340,30 @@ headline(11, "条款 18：markStrategyDataDirty Set 去重 + 向后 60 日 + 事
     db.setMarket(d, { dailyMarket: 1, sentiment: 1, bars: 5000 });
     db.seedRevision(d, 1);
   }
-  const inputs = ["2026-09-10", "2026-09-10", "2026-09-12"]; // 含重复
+  const latest = calendar[calendar.length - 1];
+  const inputs = ["2026-09-10", "2026-09-10", "2026-09-12"]; // 含重复，且都早于最新日 60+ 个交易日
   await api.markStrategyDataDirty({ tradeDates: inputs, reason: "fix-script" });
 
-  check(callCount(db, SQL.FORWARD_TRADING_DATES) === 2,
-    `Set 去重后只展开 2 个唯一日期（实际 ${callCount(db, SQL.FORWARD_TRADING_DATES)} 次）`);
+  check(callCount(db, SQL.FORWARD_TRADING_DATES) === 0,
+    `不再按交易日历向后展开（FORWARD_TRADING_DATES 调用 ${callCount(db, SQL.FORWARD_TRADING_DATES)} 次）`);
   check(callCount(db, SQL.MARK_DIRTY_BATCH) === 1,
-    `事务内只有 1 条 unnest 批量 UPDATE（实际 ${callCount(db, SQL.MARK_DIRTY_BATCH)}）`);
+    `事务内只有 1 条批量 UPDATE（实际 ${callCount(db, SQL.MARK_DIRTY_BATCH)}）`);
   const batch = db.calls.find((c) => c.sql === SQL.MARK_DIRTY_BATCH);
   const dates = (batch?.params[0] ?? []) as readonly string[];
-  check(new Set(dates).size === dates.length && dates.includes("2026-09-10") && dates.includes("2026-09-12"),
-    `批量参数无重复且含两个输入日期（共 ${dates.length} 个日期）`);
-  check(dates.length > 2, `向后展开了后续交易日（共 ${dates.length} 个，> 2）`);
-  check(dates.filter((d) => d > "2026-09-12").length <= 60,
-    `向后展开不超过 60 个交易日（实际 ${dates.filter(d=>d>"2026-09-12").length}）`);
-  check(db.revisions.find((r) => r.tradeDate === "2026-09-10")?.revision === 2 &&
-    db.revisions.find((r) => r.tradeDate === "2026-09-12")?.revision === 2,
-    "两个输入日期各 revision+1（重复输入没有 +2）");
-  check(db.revisions.filter((r) => r.dirty).length > 2,
-    `向后窗口内日期一并标脏（dirty 行数=${db.revisions.filter(r=>r.dirty).length}）`);
-  check(db.jobs.length === 0, "标脏不创建 Job（由对账两路收敛）");
-  console.log(`     evidence: expanded=${dates.length}, dirty=${db.revisions.filter(r=>r.dirty).length}, log=${JSON.stringify(logs.find(l=>l.msg==="data marked dirty")?.meta)}`);
+  check(dates.length === 1 && dates[0] === latest,
+    `批量参数只含最新交易日 ${latest}（实际 ${dates.join(",")}）`);
+  check(db.revisions.find((r) => r.tradeDate === "2026-09-10")?.revision === 1 &&
+    db.revisions.find((r) => r.tradeDate === "2026-09-12")?.revision === 1,
+    "修正日期本身的 revision 不动（没有任何读路径按历史日期取快照）");
+  check(db.revisions.find((r) => r.tradeDate === latest)?.revision === 2,
+    "最新交易日 revision+1（重复输入、多个日期也只 +1）");
+  check(db.revisions.filter((r) => r.dirty).length === 1,
+    `只有最新交易日被标脏（dirty 行数=${db.revisions.filter(r=>r.dirty).length}）`);
+  const job = db.jobs[0];
+  check(db.jobs.length === 1 && job?.tradeDate === latest && job?.dataRevision === 2 && job?.priority === 0,
+    `直接建 1 条最新日 P0 任务，不等 17/21 点对账（jobs=${db.jobs.length}）`);
+  check(String(job?.reason ?? "").startsWith("dirty:fix-script"), `任务 reason 标明来源（${job?.reason}）`);
+  console.log(`     evidence: dirtyBatch=${dates.join(",")}, jobs=${db.jobs.length}, log=${JSON.stringify(logs.find(l=>l.msg==="data marked dirty")?.meta)}`);
 }
 
 // ------------------------------------------------------------

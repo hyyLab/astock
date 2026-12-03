@@ -27,7 +27,7 @@ import {
   CURRENT_SNAPSHOT_SCHEMA_VERSION, CURRENT_STRATEGY_VERSION,
   currentStrategyKey, strategyCacheKey, type StrategyKey,
 } from "@/lib/services/strategyVersion";
-import { READ_LATEST_TRADE_DATE } from "@/lib/services/strategyReadSql";
+import { READ_LATEST_TRADE_DATE, READ_STALE_PREVIOUS_DATE } from "@/lib/services/strategyReadSql";
 import type { SqlRunner } from "@/lib/services/strategySqlRunner";
 import { cacheGetAny, cacheGetTtl, cacheSet } from "@/lib/cache";
 import { recordFallback } from "@/lib/services/strategyObservability";
@@ -53,6 +53,8 @@ export interface StrategyReadMeta {
   fallback: boolean;
   trimmed?: boolean;
   errorKind?: ReadErrorKind;
+  /** stale 来自更早交易日时，标出快照实际所属的交易日（asOf 仍是目标日）。 */
+  staleFromTradeDate?: string;
 }
 
 export interface StrategyReadResult {
@@ -159,6 +161,7 @@ export function parseSnapshotPayload(row: { payload: unknown }): Record<string, 
 
 interface SnapshotRow {
   payload: unknown;
+  tradeDate?: string;
   dataRevision?: number;
   strategyVersion?: string;
   schemaVersion?: number;
@@ -367,6 +370,26 @@ export async function readStrategy(deps: StrategyReadDeps): Promise<StrategyRead
             row.builtAt === undefined ? undefined : String(row.builtAt));
         }
         log("error", "stale payload 无法解析，按快照不存在处理", { key });
+      }
+    }
+
+    // ③b 同日没有任何兼容快照 → 取更早交易日最近一份（新交易日 worker 未算完时不回到现算老路）。
+    //     与③同纪律：schemaVersion 二次校验，结果按 stale 标注，绝不写目标 key 缓存。
+    const prevRows = await deps.runner.query<SnapshotRow>(READ_STALE_PREVIOUS_DATE, [
+      asOf, CURRENT_SNAPSHOT_SCHEMA_VERSION, CURRENT_STRATEGY_VERSION,
+    ]);
+    if (prevRows.length > 0 && isSchemaCompatible(prevRows[0])) {
+      const row = prevRows[0];
+      const payload = parseSnapshotPayload(row);
+      if (payload) {
+        deps.recordFallback(true);
+        log("warn", "serving previous-date stale snapshot (never cached)", {
+          key, staleFromTradeDate: row.tradeDate, dataRevision: row.dataRevision,
+        });
+        const res = finalize(ctx, "stale", payload, STRATEGY_SOURCE.STALE, true,
+          row.builtAt === undefined ? undefined : String(row.builtAt));
+        if (res.meta && row.tradeDate) res.meta.staleFromTradeDate = String(row.tradeDate);
+        return res;
       }
     }
 

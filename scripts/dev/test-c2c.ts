@@ -142,7 +142,7 @@ headline(3, "条款 24：两个不纳入脚本只留注释、seed 走全量失�
 }
 
 // ------------------------------------------------------------
-headline(4, "C2b §5 边界修复：全新交易日也会被标脏，连跑 3 次合并成 1 条 Job");
+headline(4, "C2b §5 边界修复：最新日即使没有 DataRevision 行也会被标脏；连跑 3 次只 bump 最新日");
 {
   const { db, api } = harness();
   // 交易日历里放 3 个交易日；DataRevision 一行都没有（模拟从未采集钩子建过水位）。
@@ -155,22 +155,26 @@ headline(4, "C2b §5 边界修复：全新交易日也会被标脏，连跑 3 �
       reason: `fix-run-${i}`,
     });
   }
-  check(db.revisions.length === 3,
-    `向后展开后 3 个交易日都有 DataRevision 行（实际 ${db.revisions.length}）`);
+  // 2026-12-03 评审修复：标脏不再向后展开，只 bump 最新交易日（见 strategyDataRevision.markStrategyDataDirty）。
+  check(db.revisions.length === 1 && db.revisions[0]?.tradeDate === "2026-12-03",
+    `只为最新交易日建 DataRevision 行（实际 ${JSON.stringify(db.revisions.map(r=>r.tradeDate))}）`);
   check(db.revisions.every((r) => r.dirty === true),
     `全部 dirty=true（C2c 之前新行会是 false 而被对账漏掉）：${JSON.stringify(db.revisions.map(r=>[r.tradeDate,r.dirty]))}`);
-  check(db.revisions.find((r) => r.tradeDate === "2026-12-01")?.revision === 3 &&
-    db.revisions.find((r) => r.tradeDate === "2026-12-02")?.revision === 3,
-    "连跑 3 次各 revision+3，Set 去重让同一日期没有 +6");
+  check(db.revisions.find((r) => r.tradeDate === "2026-12-03")?.revision === 3 &&
+    !db.revisions.some((r) => r.tradeDate === "2026-12-01"),
+    "连跑 3 次最新日 revision+3，Set 去重让重复输入没有 +6；修正日期本身不建行");
   check(callCount(db, ENSURE_REVISION_ROWS) === 3 && callCount(db, SQL.MARK_DIRTY_BATCH) === 3,
     "每次都在同一事务内：ENSURE_REVISION_ROWS + MARK_DIRTY_BATCH 各 1 条");
 
   const before = db.calls.length;
+  const jobsBefore = db.jobs.length;
   await api.reconcileStrategyJobs({
     slot: "reconcile-17", slotKey: reconcileSlotKey("2026-12-04", "reconcile-17"),
   });
-  check(db.jobs.length === 3 && db.jobs.every((j) => j.dataRevision === 3),
-    `3 个脏日期各按最终 revision 建 1 条 Job（连跑 3 次只算最后一次，实际 ${db.jobs.length} 条）`);
+  // 对账第②路仍会给最近 3 日里缺快照的非最新日建任务；worker 对非最新日直接 SUPERSEDED、不做构建。
+  const latestJobs = db.jobs.filter((j) => j.tradeDate === "2026-12-03");
+  check(jobsBefore === 3 && latestJobs.length === 3 && latestJobs.some((j) => j.dataRevision === 3),
+    `每次标脏直接建最新日任务（旧 revision 由发布前复查判 SUPERSEDED），对账不重复建最新日任务（最新日 ${latestJobs.length} 条）`);
   check(db.revisions.every((r) => !r.dirty), "对账批量清脏完成");
   check(callCount(db, SQL.RECONCILE_DIRTY_SCAN) >= 1 && db.calls.length > before,
     "对账第①路确实执行（两路并集不变）");

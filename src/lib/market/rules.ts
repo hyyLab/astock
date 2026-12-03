@@ -41,14 +41,49 @@ export function round2(x: number): number {
   return Math.round((x + Number.EPSILON) * 100) / 100;
 }
 
+/**
+ * 理论涨跌停价（整数分）。交易所口径：prevClose×(1±rate) 四舍五入到分。
+ * 全程整数运算：浮点 round2 在 1.15×1.1、4.30×1.05 这类值上会少 1 分
+ * （1.00–50.00 元 × 10/20/5% 约 1.47 万组合里错 9–10 个）。
+ * rate 是小数（0.1 = 10%），按万分比取整，覆盖 5/10/20/30%。
+ */
+export function limitPriceCents(prevClose: number, rate: number, dir: 1 | -1): number {
+  const prevCents = Math.round(prevClose * 100);
+  const bp = Math.round(rate * 10000);
+  return Math.floor((prevCents * (10000 + dir * bp) + 5000) / 10000);
+}
+
+/** 理论涨跌停价（元），rate 为小数。 */
+export function limitPriceOf(prevClose: number, rate: number, dir: 1 | -1): number {
+  return limitPriceCents(prevClose, rate, dir) / 100;
+}
+
+/**
+ * 价格是否处在涨/跌停价上。
+ * - "exact"：按分精确比对，用于不复权价格（交易所真实价、涨停池、实盘输入）。
+ * - "adjusted"：用于前复权序列（DailyBarAll）。复权后再取整可能把真实涨停价挪开一档，
+ *   因此允许 ±1 分，同时要求涨跌幅满足相对下限 rate − max(0.1pp, 半档/prevClose)，
+ *   避免低价股把「差一档」误判为触板（例：3.00→3.29 不算涨停）。与 trendBacktest.atLimit 同口径。
+ */
+export type LimitMatchMode = "exact" | "adjusted";
+export function isAtLimitPrice(
+  px: number, prevClose: number, rate: number, dir: 1 | -1, mode: LimitMatchMode = "exact",
+): boolean {
+  if (!(prevClose > 0) || !(px > 0) || !(rate > 0) || !Number.isFinite(px) || !Number.isFinite(prevClose)) return false;
+  const diff = Math.round(px * 100) - limitPriceCents(prevClose, rate, dir);
+  if (diff === 0) return true;
+  if (mode === "exact" || Math.abs(diff) > 1) return false;
+  return dir * (px / prevClose - 1) >= rate - Math.max(0.001, 0.005 / prevClose);
+}
+
 /** 理论涨停价 */
 export function limitUpPriceOf(prevClose: number, pct: number): number {
-  return round2(prevClose * (1 + pct / 100));
+  return limitPriceOf(prevClose, pct / 100, 1);
 }
 
 /** 理论跌停价 */
 export function limitDownPriceOf(prevClose: number, pct: number): number {
-  return round2(prevClose * (1 - pct / 100));
+  return limitPriceOf(prevClose, pct / 100, -1);
 }
 
 export type BarStatus = "limitUp" | "broken" | "limitDown" | null;
