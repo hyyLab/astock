@@ -1,0 +1,19 @@
+{
+  "updatedAt": "2026-12-03",
+  "holdings": [
+    {
+      "code": "600519",
+      "name": "示例股份A",
+      "cost": 10.5,
+      "positionPct": 20,
+      "stop": 10.1
+    },
+    {
+      "code": "300750",
+      "name": "示例股份B",
+      "cost": 25.0,
+      "positionPct": 10,
+      "stop": 24.2
+    }
+  ]
+}
