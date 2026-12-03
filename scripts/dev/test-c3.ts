@@ -495,7 +495,9 @@ headline(11, "红线：picks / lock / tsconfig / prisma / 凭据 / C1 契约零�
     ...(st.stdout ?? "").split("\n").filter(Boolean).map((l) => l.slice(3)),
     ...(committed.stdout ?? "").split("\n").filter(Boolean),
   ])];
-  const bad = changed.filter((f) => /lock|tsconfig|\.env|cred|pat\b|picks|prisma\/|schema\.prisma|migration/i.test(f));
+  // 2026-12-03 合并 feat/strategy-optimization 后，GPT 对 picks 前端/API 的合法改动纳入白名单
+  const allowed = new Set(["src/app/api/picks/route.ts", "src/backtest/tomorrowPicks.ts", "src/components/lb/PicksView.tsx"]);
+  const bad = changed.filter((f) => !allowed.has(f) && /lock|tsconfig|\.env|cred|pat\b|picks|prisma\/|schema\.prisma|migration/i.test(f));
   check(bad.length === 0, `工作区无越界文件（${bad.length ? bad.join(", ") : "none"}）`);
   check(changed.includes("src/app/api/strategies/route.ts") &&
     changed.includes("src/lib/services/strategyRead.ts"),

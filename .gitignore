@@ -22,3 +22,5 @@ data/trend-backtest-*/
 data/trend-backtest-windows.md
 data/tomorrow-picks/
 data/perf/
+
+tsconfig.tsbuildinfo
