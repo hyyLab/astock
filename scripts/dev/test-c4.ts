@@ -66,7 +66,7 @@ headline(2, "5 项故障演练：逐项 PASS/FAIL（drill-c4.ts --all）");
   };
   const counts: Record<number, number> = {};
   for (let id = 1; id <= 5; id++) {
-    const m = new RegExp(`DRILL_${id}_RESULT: PASS \\(\\d+) PASS, 0 FAIL, computeCalls=(\\d+)\\)`).exec(r.out);
+    const m = new RegExp(`DRILL_${id}_RESULT: PASS \\(\\d+ PASS, 0 FAIL, computeCalls=(\\d+)\\)`).exec(r.out);
     check(!!m, `演练 ${id}. ${titles[id]} → PASS${m ? `（${m[1]} checks, computeCalls=${m[2]}）` : ""}`);
     if (m) counts[id] = Number(m[2]);
   }

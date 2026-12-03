@@ -61,7 +61,7 @@ GET /api/picks
 | `src/components/lb/PicksView.tsx` | 156-190, 204-212, 238-243 | 202 轮询（每 2s，`timer=setTimeout(poll,2000)` 177）；进度态 `prog`/`staleAt`（157-158）；无数据时进度屏（204-211）；有上次结果时先展示 + 金色横幅「后台正在重新计算…算完自动替换」（238-243）；failed 走原错误屏 + 重试 |
 | `src/instrumentation.ts` | 8-15 | 启动 20s 后（与调度器缺口自检同时点）后台预热 `/api/review/latest` 冷算一次写缓存；失败只记日志，不重试、不阻塞启动 |
 | `scripts/dev/test-c3.ts` | 498-501 | allowed 集合追加本单新文件（沿 2026-12-03 同一前例） |
-| `scripts/dev/test-c4.ts` | 147-149, 189-190 | allowed 集合追加；分支白名单加 `feat/picks-worker` |
+| `scripts/dev/test-c4.ts` | 69, 147-149, 189-190 | **69：修复 main 上已存在的模板正则括号失衡**（`PASS \\(\\d+) PASS` 中 `\\d+` 后多一个未转义 `)`，一执行演练汇总就 SyntaxError，阻断验收；修复后与 104 行正则字面量同构）；allowed 集合与分支白名单追加 |
 | `scripts/perf/bench-picks-coop.ts` | 新增 1-136 | 离线基准：同步 vs 可让出的冻结时长对比 + 指纹一致性断言（不连 DB，mock 同 drill-c4 手法） |
 | `docs/picks-worker-2026-12-03.md` | 新增 | 本文档 |
 
@@ -70,7 +70,7 @@ GET /api/picks
 ```bash
 bunx tsc --noEmit                  # 0 报错
 bun run scripts/dev/test-c3.ts     # 95 PASS, 0 FAIL（离线，不连 PG；白名单已含本分支）
-bun run scripts/dev/test-c4.ts     # 全绿（离线演练 + 分支白名单）
+bun run scripts/dev/test-c4.ts     # 44 PASS, 0 FAIL，C4 VERIFY OK（含本分支白名单 + 69 行正则修复）
 bun scripts/perf/bench-picks-coop.ts 5400 300   # 全市场同口径：冻结 12.0s → 163ms，指纹一致
 ```
 
@@ -95,6 +95,7 @@ curl -s localhost:3000/api/picks?preset=optimized | head -c 200
 ## 5. 边界与遗留
 
 - 单实例前提（同 `scripts/strategy-worker.ts` 裁决 23）：队列/作业记录在进程内存，多实例部署时各实例独立计算、互不共享进度（结果仍写各自缓存，行为正确但可能重复算）。
+- `scripts/dev/test-c4.ts:69` 的正则括号失衡是 main 上已存在的缺陷（eae4ac5 之后引入，非本单引入）：`new RegExp` 一构造就抛 SyntaxError，导致 main 上 test-c4 无法跑完演练汇总；本单最小修复（删一个多余 `)`），否则本单验收无法全绿。
 - 202 的 `stale` 只在 `picks:last:v4:*` 未过期（24h）时返回；首次冷启动（无历史结果）只有进度提示。
 - `next` 手工指定下一交易日时与 preset 同理：key 里带 `next`，作业按 next 参数计算，语义与旧实现一致。
 - buildFeaturesAsync 实测最大单次冻结 163ms（高于 25ms 目标，来自 bun GC 暂停等固有抖动），仍比旧行为改善 ~74×；如需进一步压低可另开单做 worker_threads/子进程真并行（本单按「方案 A 最小改动」不动部署形态）。
