@@ -153,20 +153,41 @@ export default function PicksView() {
   const [data, setData] = useState<TomorrowPicksResult | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
+  // /api/picks 202（后台计算中）状态：阶段进度 + 上次结果计算时间
+  const [prog, setProg] = useState<{ status: "queued" | "computing"; stage: string; ratio: number } | null>(null);
+  const [staleAt, setStaleAt] = useState<string | null>(null);
 
   const [reloadTick, setReloadTick] = useState(0);
   // setState only inside async callbacks (react-hooks/set-state-in-effect); loading is raised by the triggers below.
+  // 202 轮询：服务器返回「后台计算中」时每 2s 重取一次，直到后台队列算完写缓存（200）。
+  // 计算在服务端进程内队列执行且分块让出事件循环，本页等待期间其他页面完全不受影响。
   useEffect(() => {
     let alive = true;
-    fetch("/api/picks?preset=" + preset)
-      .then((r) => r.json())
-      .then((j) => { if (!alive) return; if (j.error) throw new Error(j.error); setData(j); setError(null); })
-      .catch((e) => { if (alive) setError(e.message); })
-      .finally(() => { if (alive) setLoading(false); });
-    return () => { alive = false; };
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const poll = () => {
+      fetch("/api/picks?preset=" + preset)
+        .then((r) => r.json())
+        .then((j) => {
+          if (!alive) return;
+          if (j.error) throw new Error(j.error);
+          if (j.status === "queued" || j.status === "computing") {
+            setProg({ status: j.status, stage: j.stage ?? "", ratio: typeof j.ratio === "number" ? j.ratio : 0 });
+            setStaleAt(j.staleComputedAt ?? null);
+            if (j.stale) setData((prev) => prev ?? (j.stale as TomorrowPicksResult)); // 有上次结果：先展示，算完自动替换
+            timer = setTimeout(poll, 2000);
+            return;
+          }
+          setProg(null); setStaleAt(null);
+          if (j.status === "failed") { setError(j.error ?? "后台计算失败"); setLoading(false); return; }
+          setData(j); setError(null); setLoading(false);
+        })
+        .catch((e) => { if (alive) { setError(e.message); setProg(null); setLoading(false); } });
+    };
+    poll();
+    return () => { alive = false; if (timer) clearTimeout(timer); };
   }, [preset, reloadTick]);
-  const load = () => { setLoading(true); setReloadTick((x) => x + 1); };
-  const choose = (x: "optimized" | "baseline") => { if (x !== preset) { setLoading(true); setPreset(x); } };
+  const load = () => { setLoading(true); setProg(null); setReloadTick((x) => x + 1); };
+  const choose = (x: "optimized" | "baseline") => { if (x !== preset) { setLoading(true); setProg(null); setPreset(x); } };
 
   const header = (
     <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -180,7 +201,14 @@ export default function PicksView() {
     </div>
   );
 
-  if (loading) return <div className="space-y-3">{header}<div className="flex items-center justify-center gap-2 py-20 text-dim"><RefreshCw className="h-4 w-4 animate-spin" /> 选股计算中（读取近 300 个交易日全市场日线，首次约需十几秒）…</div></div>;
+  if (loading && !data) return (
+    <div className="space-y-3">{header}
+      <div className="flex items-center justify-center gap-2 py-20 text-dim">
+        <RefreshCw className="h-4 w-4 animate-spin" />
+        <span>选股计算中（读取近 300 个交易日全市场日线，首次约需十几秒；后台执行，其他页面可正常使用）{prog ? ` · ${prog.stage}${prog.ratio > 0 && prog.ratio < 1 ? ` ${Math.round(prog.ratio * 100)}%` : ""}` : "…"}</span>
+      </div>
+    </div>
+  );
   if (error || !data) return <div className="space-y-3">{header}<div className="py-20 text-center text-dim">加载失败：{error}<button onClick={load} className="ml-2 rounded border border-border px-2 py-0.5 hover:bg-subtle">重试</button></div></div>;
 
   const groups = data.summary.map((s) => ({ s, picks: data.picks.filter((p) => p.strategy === s.strategy) }));
@@ -207,6 +235,12 @@ export default function PicksView() {
   return (
     <div className="space-y-3">
       {header}
+      {prog && data && (
+        <div className="flex items-center gap-2 rounded border border-gold/40 bg-gold/5 px-3 py-1.5 text-[12px] text-gold">
+          <RefreshCw className="h-3.5 w-3.5 shrink-0 animate-spin" />
+          <span>后台正在用最新数据重新计算（{prog.stage}{prog.ratio > 0 && prog.ratio < 1 ? ` ${Math.round(prog.ratio * 100)}%` : ""}）·{staleAt ? ` 以下为 ${new Date(staleAt).toLocaleString()} 计算的上次结果` : " 以下为上次结果"}，算完自动替换</span>
+        </div>
+      )}
       <section className="rounded border border-border bg-card p-3">
         <div className="flex flex-wrap items-center gap-2 text-[12px]">
           <span className={`rounded px-2 py-0.5 text-[12px] font-medium ${regimeCls(data.market.regime)}`}>市场{data.market.regime}</span>

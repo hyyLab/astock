@@ -496,7 +496,9 @@ headline(11, "红线：picks / lock / tsconfig / prisma / 凭据 / C1 契约零�
     ...(committed.stdout ?? "").split("\n").filter(Boolean),
   ])];
   // 2026-12-03 合并 feat/strategy-optimization 后，GPT 对 picks 前端/API 的合法改动纳入白名单
-  const allowed = new Set(["src/app/api/picks/route.ts", "src/backtest/tomorrowPicks.ts", "src/components/lb/PicksView.tsx", "tsconfig.tsbuildinfo"]);
+  // 2026-12-03 feat/picks-worker：/picks 冷启动计算移出请求线程（进程内队列 + 协作式让出），离线演练，同前例
+  const allowed = new Set(["src/app/api/picks/route.ts", "src/backtest/tomorrowPicks.ts", "src/components/lb/PicksView.tsx", "tsconfig.tsbuildinfo",
+    "src/lib/picks/picksJobRunner.ts", "scripts/perf/bench-picks-coop.ts", "docs/picks-worker-2026-12-03.md"]);
   const bad = changed.filter((f) => !allowed.has(f) && /lock|tsconfig|\.env|cred|pat\b|picks|prisma\/|schema\.prisma|migration/i.test(f));
   check(bad.length === 0, `工作区无越界文件（${bad.length ? bad.join(", ") : "none"}）`);
   check(changed.includes("src/app/api/strategies/route.ts") &&

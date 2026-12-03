@@ -21,8 +21,8 @@ import { scoreSealQualityBatch, calculateWilderAtr14, deriveSigma, type SealRati
 import { buildC2Plan, isOneWordLimitUp, type C2Plan } from "./limitUpPlaybookC2";
 import { isAtLimitPrice, limitPriceOf } from "@/lib/market/rules";
 import {
-  breadthAvg, buildHistUntil, histOf, loadTrendData, resolveParams, trendStrategyDefinitions, weekKey,
-  type StrategySignalContext, type TrendDataSet, type TrendFeature, type TrendPresetId, type TrendStrategyId,
+  breadthAvg, buildHistUntil, buildHistUntilAsync, histOf, loadTrendData, resolveParams, trendStrategyDefinitions, weekKey,
+  type Hist, type StrategySignalContext, type TrendCoop, type TrendDataSet, type TrendFeature, type TrendPresetId, type TrendStrategyId,
 } from "./trendBacktest";
 
 export type BuyMode = "水下低吸" | "横盘低吸" | "突破追涨";
@@ -402,10 +402,12 @@ function toSealQualityInput(stockCode: string, meta: LimitUpMetaRow | BrokenLimi
   };
 }
 
-function buildLimitUpEventCandidates(
+/** coop 注入时逐事件日让出：buildHistUntil / ATR14 打分是同步 CPU 块，不切会冻结同进程其他请求。 */
+async function buildLimitUpEventCandidates(
   data: TrendDataSet, limitRows: LimitUpMetaRow[], brokenRows: BrokenLimitMetaRow[],
   industries: Map<string, string | null>,
-): { candidates: LimitUpEventCandidate[]; coverage: LimitUpEventCoverage } {
+  coop?: TrendCoop,
+): Promise<{ candidates: LimitUpEventCandidate[]; coverage: LimitUpEventCoverage }> {
   const latestIndex = latestCompleteIndex(data);
   if (latestIndex < 1) return { candidates: [], coverage: emptyEventCoverage() };
   const currentDate = data.dates[latestIndex], previousDate = data.dates[latestIndex - 1];
@@ -415,7 +417,9 @@ function buildLimitUpEventCandidates(
     meta: LimitUpMetaRow | BrokenLimitMetaRow | null; sealed: boolean; themes: string[]; industry: string | null;
     atr14: number | null; sigma: number | null }> = [];
   for (const eventDate of [currentDate, previousDate]) {
-    const dayIndex = data.dates.indexOf(eventDate), history = buildHistUntil(data, dayIndex);
+    const dayIndex = data.dates.indexOf(eventDate);
+    const history = coop ? await buildHistUntilAsync(data, dayIndex, coop) : buildHistUntil(data, dayIndex);
+    if (coop) await coop.yield(); // 让出：本日逐 bar 触板判定 + ATR14 打分是同步 CPU 块
     for (const bar of data.barsByDate.get(eventDate) ?? []) {
       if (bar.isSt || bar.tradingAge < 5) continue;
       const prior = histOf(history, bar.stockCode), previous = prior[prior.length - 1];
@@ -500,6 +504,9 @@ export interface BuildPicksOptions {
   nextTradeDate?: string;
   /** stockCode → industry (StockBasic), fallback grouping for the same-theme cap. */
   industries?: Map<string, string | null>;
+  /** 预构建的逐股历史窗口（getTomorrowPicks 在 coop 注入时用 buildHistUntilAsync 分块构建后传入，
+   *  避免本函数内同步重建全市场历史冻结事件循环）；缺省时行为与旧版一致（同步 buildHistUntil）。 */
+  hist?: Hist;
 }
 
 /** 同一题材 / 板块最多几只进入买入清单（其余转为观察） */
@@ -510,7 +517,7 @@ export function buildTomorrowPicks(data: TrendDataSet, opts: BuildPicksOptions =
   const preset = opts.preset ?? "optimized", maxPer = opts.maxPerStrategy ?? 5;
   const i = latestCompleteIndex(data);
   if (i < 0) throw new Error("没有可用的最新交易日日线数据");
-  const date = data.dates[i], rows = data.barsByDate.get(date) ?? [], hist = buildHistUntil(data, i), m = data.marketByDate.get(date);
+  const date = data.dates[i], rows = data.barsByDate.get(date) ?? [], hist = opts.hist ?? buildHistUntil(data, i), m = data.marketByDate.get(date);
   const cov = data.coverage.find((x) => x.tradeDate === date);
   const ctx: StrategySignalContext = { rows, hist, market: m ?? { tradeDate: date, limitUpCount: 0, brokenCount: 0, highestBoard: 0, breadthAboveMa20: 0, sentimentStage: null }, data, dayIndex: i, activeStocks: cov?.activeStocks ?? rows.length };
 
@@ -610,11 +617,13 @@ async function readBacktestLines(preset: TrendPresetId): Promise<Partial<Record<
   } catch { return {}; }
 }
 
-export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStrategy?: number; nextTradeDate?: string } = {}): Promise<TomorrowPicksResult> {
+export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStrategy?: number; nextTradeDate?: string; coop?: TrendCoop } = {}): Promise<TomorrowPicksResult> {
   const preset = opts.preset ?? "optimized";
+  const coop = opts.coop;
   if (opts.nextTradeDate !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(opts.nextTradeDate)) throw new Error("nextTradeDate must be YYYY-MM-DD");
+  coop?.progress?.("读取全市场日线", 0.03);
   const [data, backtest, cal, basics] = await Promise.all([
-    loadTrendData({ capFallback: true }), readBacktestLines(preset),
+    loadTrendData({ capFallback: true, coop }), readBacktestLines(preset),
     db.$queryRaw<Array<{ d: string }>>`SELECT DISTINCT "tradeDate" AS d FROM "DailyBarAll" ORDER BY 1`,
     db.stockBasic.findMany({ select: { stockCode: true, industry: true } }),
   ]);
@@ -630,7 +639,12 @@ export async function getTomorrowPicks(opts: { preset?: TrendPresetId; maxPerStr
       FROM "BrokenLimit" WHERE "tradeDate" IN (${currentDate}, ${previousDate})`,
   ]);
   const industries = new Map(basics.map((b) => [b.stockCode, b.industry]));
-  const built = buildLimitUpEventCandidates(data, limitRows, brokenRows, industries);
+  if (coop) await coop.yield(); // 让出：涨停事件候选构建是同步 CPU 段
+  const built = await buildLimitUpEventCandidates(data, limitRows, brokenRows, industries, coop);
+  coop?.progress?.("战法筛选与买法", 0.86);
+  if (coop) await coop.yield(); // 让出：逐股历史窗口重建 / 战法 select 是同步 CPU 段
+  // coop 注入时用 buildHistUntilAsync 分块预构建历史窗口，传入 buildTomorrowPicks（同步、结果一致）。
+  const preHist = coop ? await buildHistUntilAsync(data, latestIndex, coop) : undefined;
   return buildTomorrowPicks(data, { ...opts, preset, backtest, eventCandidates: built.candidates,
-    eventCoverage: built.coverage, calendar: cal.map((x) => String(x.d).slice(0, 10)), industries });
+    eventCoverage: built.coverage, calendar: cal.map((x) => String(x.d).slice(0, 10)), industries, hist: preHist });
 }

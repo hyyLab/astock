@@ -153,35 +153,77 @@ function atLimit(close:number,prev:number,rate:number,dir:1|-1){
 }
 function validBar(b:TrendBar){return [b.open,b.high,b.low,b.close,b.volume].every(Number.isFinite)&&b.open>0&&b.high>0&&b.low>0&&b.close>0&&b.volume>0;}
 function rollingBand(a:number[],lo:number,hi:number,fl:number,fh:number){const x=a.filter(Number.isFinite).slice(-60);return x.length>=20?[quantile(x,lo),quantile(x,hi)] as const:[fl,fh] as const;}
-export function buildFeatures(bars:TrendBar[]){
-  const groups=new Map<string,TrendBar[]>();for(const b of bars){const a=groups.get(b.stockCode)||[];a.push(b);groups.set(b.stockCode,a);}
-  const out=new Map<string,TrendFeature[]>();
-  for(const rows of groups.values()){
-    rows.sort((a,b)=>a.tradeDate.localeCompare(b.tradeDate));
-    for(let i=0;i<rows.length;i++){
-      const b=rows[i];if(!validBar(b))continue;
-      const w=(n:number)=>rows.slice(Math.max(0,i-n+1),i+1),s10=w(10),s20=w(20),s60=w(60);
-      const ma=(n:number)=>avg(w(n).map(x=>x.close)),old20=rows.slice(Math.max(0,i-29),Math.max(0,i-9)),old60=rows.slice(Math.max(0,i-69),Math.max(0,i-9));
-      const prev=rows[i-1]?.close??b.close, f:TrendFeature={...b,ma10:ma(10),ma20:ma(20),ma60:ma(60),
-        ma20Slope10:old20.length===20?pct(ma(20),avg(old20.map(x=>x.close))):0,
-        ma60Slope10:old60.length===60?pct(ma(60),avg(old60.map(x=>x.close))):0,
-        volumeRatio:rows.slice(Math.max(0,i-20),i).length===20&&avg(rows.slice(i-20,i).map(x=>x.volume))>0?b.volume/avg(rows.slice(i-20,i).map(x=>x.volume)):0,rps60:0,
-        return5:rows.slice(Math.max(0,i-5),i+1).length===6?pct(b.close,rows[i-5].close):0,return20:rows.slice(Math.max(0,i-20),i+1).length===21?pct(b.close,rows[i-20].close):0,
-        return60:rows.slice(Math.max(0,i-60),i+1).length===61?pct(b.close,rows[i-60].close):0,
-        amplitude20:s20.length===20?Math.max(...s20.map(x=>x.high))/Math.min(...s20.map(x=>x.low))-1:Infinity,
-        high20Close:s20.length?Math.max(...s20.map(x=>x.close)):0,high60:s60.length===60?Math.max(...s60.map(x=>x.high)):0,
-        low20:s20.length===20?Math.min(...s20.map(x=>x.low)):0,
-        drawdown20:s20.length===20?1-Math.min(...s20.map(x=>x.close))/Math.max(...s20.map(x=>x.close)):Infinity,
-        isOneWord:Math.abs(b.high-b.low)<1e-6,isLimitUp:atLimit(b.close,prev,b.limitRate,1),
-        isLimitDown:atLimit(b.close,prev,b.limitRate,-1),
-        atr20:s20.length===20?avg(s20.map((x,j)=>{const pc=rows[i-19+j-1]?.close??x.open;return Math.max(x.high-x.low,Math.abs(x.high-pc),Math.abs(x.low-pc));})):0,
-        closePos:b.high>b.low?(b.close-b.low)/(b.high-b.low):.5};
-      const a=out.get(b.tradeDate)||[];a.push(f);out.set(b.tradeDate,a);
-    }
+/**
+ * 协作式让出钩子（仅 /picks 后台计算注入；回测与 CLI 不注入，保持原同步快速路径）。
+ * yield 让出事件循环（setImmediate 级微让出），把长 CPU 计算切成小片，
+ * 同进程的其他请求（/api/review/latest 等）在片间照常调度、不被冻结；
+ * progress 上报粗粒度进度（stage 为人类可读阶段名，ratio∈[0,1]，仅供前端提示）。
+ */
+export interface TrendCoop{
+ yield:()=>Promise<void>;
+ progress?:(stage:string,ratio:number)=>void;
+}
+/** 相邻两次让出之间允许的最大 CPU 连续时长（毫秒）：单块 ≤~25ms，其他请求的排队延迟感知不到。 */
+const FEATURE_YIELD_MS=25;
+
+function groupBarsByStock(bars:TrendBar[]){const groups=new Map<string,TrendBar[]>();for(const b of bars){const a=groups.get(b.stockCode)||[];a.push(b);groups.set(b.stockCode,a);}return groups;}
+
+function buildFeaturesStock(rows:TrendBar[],out:Map<string,TrendFeature[]>){
+  rows.sort((a,b)=>a.tradeDate.localeCompare(b.tradeDate));
+  for(let i=0;i<rows.length;i++){
+    const b=rows[i];if(!validBar(b))continue;
+    const w=(n:number)=>rows.slice(Math.max(0,i-n+1),i+1),s10=w(10),s20=w(20),s60=w(60);
+    const ma=(n:number)=>avg(w(n).map(x=>x.close)),old20=rows.slice(Math.max(0,i-29),Math.max(0,i-9)),old60=rows.slice(Math.max(0,i-69),Math.max(0,i-9));
+    const prev=rows[i-1]?.close??b.close, f:TrendFeature={...b,ma10:ma(10),ma20:ma(20),ma60:ma(60),
+      ma20Slope10:old20.length===20?pct(ma(20),avg(old20.map(x=>x.close))):0,
+      ma60Slope10:old60.length===60?pct(ma(60),avg(old60.map(x=>x.close))):0,
+      volumeRatio:rows.slice(Math.max(0,i-20),i).length===20&&avg(rows.slice(i-20,i).map(x=>x.volume))>0?b.volume/avg(rows.slice(i-20,i).map(x=>x.volume)):0,rps60:0,
+      return5:rows.slice(Math.max(0,i-5),i+1).length===6?pct(b.close,rows[i-5].close):0,return20:rows.slice(Math.max(0,i-20),i+1).length===21?pct(b.close,rows[i-20].close):0,
+      return60:rows.slice(Math.max(0,i-60),i+1).length===61?pct(b.close,rows[i-60].close):0,
+      amplitude20:s20.length===20?Math.max(...s20.map(x=>x.high))/Math.min(...s20.map(x=>x.low))-1:Infinity,
+      high20Close:s20.length?Math.max(...s20.map(x=>x.close)):0,high60:s60.length===60?Math.max(...s60.map(x=>x.high)):0,
+      low20:s20.length===20?Math.min(...s20.map(x=>x.low)):0,
+      drawdown20:s20.length===20?1-Math.min(...s20.map(x=>x.close))/Math.max(...s20.map(x=>x.close)):Infinity,
+      isOneWord:Math.abs(b.high-b.low)<1e-6,isLimitUp:atLimit(b.close,prev,b.limitRate,1),
+      isLimitDown:atLimit(b.close,prev,b.limitRate,-1),
+      atr20:s20.length===20?avg(s20.map((x,j)=>{const pc=rows[i-19+j-1]?.close??x.open;return Math.max(x.high-x.low,Math.abs(x.high-pc),Math.abs(x.low-pc));})):0,
+      closePos:b.high>b.low?(b.close-b.low)/(b.high-b.low):.5};
+    const a=out.get(b.tradeDate)||[];a.push(f);out.set(b.tradeDate,a);
   }
-  // RPS60 = share of eligible stocks whose 60-day return <= this stock's. Sorted + upper-bound search
-  // gives the same inclusive count as the former O(n^2) double loop.
-  for(const rows of out.values()){const all=rows.filter(x=>x.tradingAge>=61&&x.return60!==0).map(x=>x.return60).sort((a,b)=>a-b);for(const r of rows){r.rps60=all.length&&r.tradingAge>=61&&r.return60!==0?upperBound(all,r.return60)/all.length:0;}}
+}
+
+/** RPS60 = share of eligible stocks whose 60-day return <= this stock's. Sorted + upper-bound search
+ *  gives the same inclusive count as the former O(n^2) double loop. */
+function rpsRows(rows:TrendFeature[]){const all=rows.filter(x=>x.tradingAge>=61&&x.return60!==0).map(x=>x.return60).sort((a,b)=>a-b);for(const r of rows){r.rps60=all.length&&r.tradingAge>=61&&r.return60!==0?upperBound(all,r.return60)/all.length:0;}}
+
+export function buildFeatures(bars:TrendBar[]){
+  const groups=groupBarsByStock(bars);
+  const out=new Map<string,TrendFeature[]>();
+  for(const rows of groups.values())buildFeaturesStock(rows,out);
+  for(const rows of out.values())rpsRows(rows);
+  return out;
+}
+
+/**
+ * buildFeatures 的可让出版：与同步版使用同一套 buildFeaturesStock / rpsRows，
+ * 分组顺序、Map 插入顺序与数学完全一致，结果逐字段相同；区别仅在每 ~FEATURE_YIELD_MS
+ * 让出一次事件循环并上报进度。/picks 后台作业用它避免长时间冻结同进程其他请求。
+ */
+export async function buildFeaturesAsync(bars:TrendBar[],coop?:TrendCoop){
+  const groups=groupBarsByStock(bars);
+  const out=new Map<string,TrendFeature[]>();
+  const stocks=[...groups.values()];
+  let chunkStart=Date.now();
+  for(let k=0;k<stocks.length;k++){
+    buildFeaturesStock(stocks[k],out);
+    if(coop&&k<stocks.length-1&&Date.now()-chunkStart>=FEATURE_YIELD_MS){coop.progress?.("生成技术特征",(k+1)/stocks.length);await coop.yield();chunkStart=Date.now();}
+  }
+  const dates=[...out.keys()];
+  chunkStart=Date.now();
+  for(let k=0;k<dates.length;k++){
+    rpsRows(out.get(dates[k])!);
+    if(coop&&k<dates.length-1&&Date.now()-chunkStart>=FEATURE_YIELD_MS){coop.progress?.("计算 RPS60 排名",(k+1)/dates.length);await coop.yield();chunkStart=Date.now();}
+  }
   return out;
 }
 export const baseEligible=(r:TrendFeature)=>r.status==="active"&&!r.isSt&&r.tradingAge>=120&&!r.isSuspended&&!r.isOneWord&&!r.isLimitUp&&!r.isLimitDown;
@@ -189,7 +231,7 @@ function buyableAtOpen(r:TrendFeature,prevClose:number){const upperLimit=prevClo
 function sellableAtOpen(r:TrendFeature,prevClose:number){const lowerLimit=prevClose*(1-r.limitRate);return !r.isSuspended&&r.open>0&&Math.abs(r.open-lowerLimit)>.01;}
 
 // ---------- shared helpers (formerly duplicated inline in each signal / runCore) ----------
-type Hist=Map<string,TrendFeature[]>;
+export type Hist=Map<string,TrendFeature[]>;
 /** Prior bars of a stock (oldest first, today excluded while signals run). */
 export const histOf=(hist:Hist,code:string)=>hist.get(code)||[];
 /** Previous bar: yesterday's row if present, else the stock's most recent historical bar. */
@@ -208,8 +250,28 @@ function ownVrQuantile(prior:TrendFeature[],q:number){const xs=prior.map(x=>x.vo
 const gapFilter=({r,prev,p}:{r:TrendFeature;prev:TrendFeature;p:Params})=>!(opt(p,"maxOpenGap")>0)||r.open/prev.close-1<=p.maxOpenGap;
 /** Rebuild the rolling per-stock history (<=120 bars) exactly as runCore sees it before processing data.dates[index]. */
 export function buildHistUntil(data:TrendDataSet,index:number):Hist{
- const hist:Hist=new Map(),push=(d:string)=>{for(const r of data.barsByDate.get(d)||[]){const a=hist.get(r.stockCode)||[];a.push(r);if(a.length>120)a.shift();hist.set(r.stockCode,a);}};
- for(const d of data.warmupDates)push(d);for(let i=0;i<index;i++)push(data.dates[i]);return hist;
+ const hist:Hist=new Map();
+ for(const d of data.warmupDates)histPushDay(hist,data,d);
+ for(let i=0;i<index;i++)histPushDay(hist,data,data.dates[i]);
+ return hist;
+}
+function histPushDay(hist:Hist,data:TrendDataSet,d:string){for(const r of data.barsByDate.get(d)||[]){const a=hist.get(r.stockCode)||[];a.push(r);if(a.length>120)a.shift();hist.set(r.stockCode,a);}}
+/**
+ * buildHistUntil 的可让出版：逐日 push 顺序与结果和同步版完全一致，仅每 ~FEATURE_YIELD_MS
+ * 让出一次事件循环。/picks 后台作业用它把最长可达秒级的全市场历史重建切成小块。
+ */
+export async function buildHistUntilAsync(data:TrendDataSet,index:number,coop?:TrendCoop):Promise<Hist>{
+ const hist:Hist=new Map();
+ let lastYield=Date.now();
+ for(const d of data.warmupDates){
+  histPushDay(hist,data,d);
+  if(coop&&Date.now()-lastYield>=FEATURE_YIELD_MS){await coop.yield();lastYield=Date.now();}
+ }
+ for(let i=0;i<index;i++){
+  histPushDay(hist,data,data.dates[i]);
+  if(coop&&Date.now()-lastYield>=FEATURE_YIELD_MS){coop.progress?.("重建历史窗口",(i+1)/Math.max(1,index));await coop.yield();lastYield=Date.now();}
+ }
+ return hist;
 }
 
 // ---------- A: 60-day breakout ----------
@@ -380,12 +442,17 @@ export interface LoadTrendOptions{
  capBackfillMaxBars?:number;
  /** Run the standard 220+80-day window ending on this date (YYYY-MM-DD) instead of the latest data. Enables multi-regime validation. */
  endDate?:string;
+ /** 协作式让出钩子：注入后 loadTrendData 的重 CPU 循环（整理日线/生成特征/题材合并/覆盖度）分块让出事件循环，
+  *  供 /picks 后台作业使用；不注入时与旧同步路径完全一致。 */
+ coop?:TrendCoop;
 }
 export async function loadTrendData(opts:LoadTrendOptions={}):Promise<TrendDataSet>{
  // Read 420 calendar days to calculate the 120-day listing-age gate; OHLCV/features use only the last 300 days of the window.
  // Default: latest DailyMarket calendar (unchanged). With endDate: DailyBarAll is the calendar source (it holds ~5 years,
  // DailyMarket may not), and DailyMarket/Sentiment rows are optional per day.
  const endDate=opts.endDate;
+ const coop=opts.coop;
+ let coopYieldAt=Date.now();
  const markets=endDate
   ?await db.dailyMarket.findMany({where:{tradeDate:{lte:endDate}},select:{tradeDate:true,limitUpCount:true,brokenCount:true},orderBy:{tradeDate:"desc"},take:420})
   :await db.dailyMarket.findMany({select:{tradeDate:true,limitUpCount:true,brokenCount:true},orderBy:{tradeDate:"desc"},take:420});
@@ -406,36 +473,56 @@ export async function loadTrendData(opts:LoadTrendOptions={}):Promise<TrendDataS
  const calendarIndex=new Map(allCalendar.map((d,i)=>[d,i]));
  const listingIndex=new Map(basics.map(b=>[b.stockCode,b.listingDate?allCalendar.findIndex(d=>d>=b.listingDate!):-1]));
  const lastCap=new Map<string,{cap:number;close:number;n:number}>();
- const age=new Map<string,number>(),raw:TrendBar[]=bars.map(x=>{const d=String(x.tradeDate).slice(0,10),b=basic.get(x.stockCode),fallback=(age.get(x.stockCode)||0)+1;age.set(x.stockCode,fallback);const start=listingIndex.get(x.stockCode)??-1,n=start>=0?(calendarIndex.get(d)??-1)-start+1:fallback;const name=b?.stockName||x.stockCode;
+ const age=new Map<string,number>();
+ const raw:TrendBar[]=[];
+ for(let bi=0;bi<bars.length;bi++){
+  const x=bars[bi];const d=String(x.tradeDate).slice(0,10),b=basic.get(x.stockCode),fallback=(age.get(x.stockCode)||0)+1;age.set(x.stockCode,fallback);const start=listingIndex.get(x.stockCode)??-1,n=start>=0?(calendarIndex.get(d)??-1)-start+1:fallback;const name=b?.stockName||x.stockCode;
   let cap=caps.get(key(d,x.stockCode))??null,capEstimated=false;
   if(opts.capFallback){const lc=lastCap.get(x.stockCode);if(cap!==null&&Number(cap)>0)lastCap.set(x.stockCode,{cap:Number(cap),close:Number(x.close),n:0});else if(lc&&lc.n<60&&lc.close>0){lc.n++;cap=lc.cap*Number(x.close)/lc.close;capEstimated=true;}}
-  return{capEstimated,tradeDate:d,stockCode:x.stockCode,open:Number(x.open),high:Number(x.high),low:Number(x.low),close:Number(x.close),volume:Number(x.volume),amount:Number(x.amount),floatMarketCap:cap===null?null:Number(cap),stockName:name,listingDate:b?.listingDate??null,status:b?.status??"unknown",isSt:/ST|退市|摘牌/i.test(name),isSuspended:!Number.isFinite(Number(x.volume))||Number(x.volume)<=0,limitRate:limitRate(x.stockCode,name),tradingAge:n};});
+  raw.push({capEstimated,tradeDate:d,stockCode:x.stockCode,open:Number(x.open),high:Number(x.high),low:Number(x.low),close:Number(x.close),volume:Number(x.volume),amount:Number(x.amount),floatMarketCap:cap===null?null:Number(cap),stockName:name,listingDate:b?.listingDate??null,status:b?.status??"unknown",isSt:/ST|退市|摘牌/i.test(name),isSuspended:!Number.isFinite(Number(x.volume))||Number(x.volume)<=0,limitRate:limitRate(x.stockCode,name),tradingAge:n});
+  // 每 ~16384 根让出一次：本循环对 ~162 万根日线是秒级 CPU 块，不切会把事件循环冻住。
+  if(coop&&(bi&0x3FFF)===0x3FFF)await coop.yield();
+ }
+ coop?.progress?.("生成技术特征",0.1);
  if(opts.capFallback){
   // Backward pass: bars before a stock's first known cap take the next known cap scaled by price (<=250 bars).
   const nextCap=new Map<string,{cap:number;close:number;n:number}>();
   for(let k=raw.length-1;k>=0;k--){const b=raw[k],nc=nextCap.get(b.stockCode);
    if(b.floatMarketCap!==null&&b.floatMarketCap>0&&!b.capEstimated)nextCap.set(b.stockCode,{cap:b.floatMarketCap,close:b.close,n:0});
-   else if(b.floatMarketCap===null&&nc&&nc.n<(opts.capBackfillMaxBars??250)&&nc.close>0){nc.n++;b.floatMarketCap=nc.cap*b.close/nc.close;b.capEstimated=true;}}
+   else if(b.floatMarketCap===null&&nc&&nc.n<(opts.capBackfillMaxBars??250)&&nc.close>0){nc.n++;b.floatMarketCap=nc.cap*b.close/nc.close;b.capEstimated=true;}
+   if(coop&&(k&0x3FFF)===0x3FFF)await coop.yield();}
  }
  const active=basics.filter(x=>x.status==="active"&&!/ST|退市|摘牌/i.test(x.stockName)).length;
  // Historical windows: today's active count overstates the universe years ago, so count stocks already listed on each day.
  const listedSorted=basics.filter(x=>x.status==="active"&&!/ST|退市|摘牌/i.test(x.stockName)).map(x=>x.listingDate??"").sort();
  const activeOn=(d:string)=>{if(!endDate)return active;let lo=0,hi=listedSorted.length;while(lo<hi){const m=(lo+hi)>>1;if(listedSorted[m]<=d)lo=m+1;else hi=m;}return lo;};
- const set=new Set(cal),valid=raw.filter(x=>set.has(x.tradeDate)&&x.status==="active"&&!x.isSt&&validBar(x));
- const barsAll=buildFeatures(valid),sent=new Map(sentiments.map(x=>[x.tradeDate,x]));
+ const set=new Set(cal);
+ const valid:TrendBar[]=[];
+ for(let vi=0;vi<raw.length;vi++){const x=raw[vi];if(set.has(x.tradeDate)&&x.status==="active"&&!x.isSt&&validBar(x))valid.push(x);if(coop&&(vi&0xFFFF)===0xFFFF)await coop.yield();}
+ coop?.progress?.("生成技术特征",0.15);
+ // coop 注入时：特征计算用可让出版（同一套 buildFeaturesStock / rpsRows，结果与同步版逐字段一致），
+ // 子进度重映射到 loadTrendData 总进度的 0.15→0.60 区间。
+ const featCoop=coop&&{yield:coop.yield,progress:(s:string,r:number)=>coop.progress?.("生成技术特征",0.15+0.45*Math.min(1,Math.max(0,r)))};
+ const barsAll=featCoop?await buildFeaturesAsync(valid,featCoop):buildFeatures(valid),sent=new Map(sentiments.map(x=>[x.tradeDate,x]));
  const market=new Map<string,MarketDay>();for(const x of markets)if(set.has(x.tradeDate)){const s=sent.get(x.tradeDate);market.set(x.tradeDate,{tradeDate:x.tradeDate,limitUpCount:x.limitUpCount,brokenCount:x.brokenCount,highestBoard:s?.highestBoard??0,breadthAboveMa20:0,sentimentStage:s?.sentimentStage??null,sentimentTemperature:s?.sentimentTemperature??null});}
  // Days without a DailyMarket row (historical windows) still need a market record for the engine.
  for(const d of cal)if(!market.has(d)){const s=sent.get(d);market.set(d,{tradeDate:d,limitUpCount:0,brokenCount:0,highestBoard:s?.highestBoard??0,breadthAboveMa20:0,sentimentStage:s?.sentimentStage??null,sentimentTemperature:s?.sentimentTemperature??null});}
  for(const [d,rs] of barsAll){const m=market.get(d);if(m)m.breadthAboveMa20=rs.length?rs.filter(x=>x.close>x.ma20).length/rs.length:0;}
  const themes=new Map<string,Map<string,number>>();for(const x of limitUps){if(!set.has(x.tradeDate))continue;let ts:string[]=[];try{const parsed=x.themes?JSON.parse(x.themes):[];ts=Array.isArray(parsed)?parsed.filter((t):t is string=>typeof t==="string"):[];}catch{}const a=themes.get(x.tradeDate)||new Map<string,number>();for(const t of ts)a.set(t,(a.get(t)||0)+1);themes.set(x.tradeDate,a);}
- for(const x of concepts){if(!set.has(x.tradeDate))continue;const a=themes.get(x.tradeDate)||new Map<string,number>();if(!a.has(x.conceptName))a.set(x.conceptName,x.limitUpCount);themes.set(x.tradeDate,a);let members:Array<{code?:string;stockCode?:string}>=[];try{const parsed=x.members?JSON.parse(x.members):[];members=Array.isArray(parsed)?parsed.filter((m):m is {code?:string;stockCode?:string}=>!!m&&typeof m==="object"):[];}catch{}for(const member of members){const code=member.code||member.stockCode;if(!code)continue;const k=key(x.tradeDate,code),tags=stockThemes.get(k)||[];if(!tags.includes(x.conceptName))tags.push(x.conceptName);stockThemes.set(k,tags);}}
+ for(const x of concepts){if(!set.has(x.tradeDate))continue;const a=themes.get(x.tradeDate)||new Map<string,number>();if(!a.has(x.conceptName))a.set(x.conceptName,x.limitUpCount);themes.set(x.tradeDate,a);let members:Array<{code?:string;stockCode?:string}>=[];try{const parsed=x.members?JSON.parse(x.members):[];members=Array.isArray(parsed)?parsed.filter((m):m is {code?:string;stockCode?:string}=>!!m&&typeof m==="object"):[];}catch{}for(const member of members){const code=member.code||member.stockCode;if(!code)continue;const k=key(x.tradeDate,code),tags=stockThemes.get(k)||[];if(!tags.includes(x.conceptName))tags.push(x.conceptName);stockThemes.set(k,tags);}
+  if(coop&&Date.now()-coopYieldAt>=FEATURE_YIELD_MS){await coop.yield();coopYieldAt=Date.now();}}
  // Full-market theme membership (B): as-of the latest snapshot ≤ day, merged into stockThemes for every stock with a bar.
  const snapshots=await loadThemeSnapshots(toDate),resolver=themeResolver(snapshots),approxDates=new Set(snapshots.filter(x=>x.approx).map(x=>x.date));
  let universeDays=0,approxDays=0;const windowSet=new Set(cal.slice(-220));
+ coop?.progress?.("合并题材快照",0.62);
  for(const d of cal){const byCode=resolver.themesByCode(d);if(!byCode)continue;if(windowSet.has(d)){universeDays++;if(approxDates.has(resolver.snapshotFor(d)!))approxDays++;}
-  for(const r of barsAll.get(d)||[]){const ts=byCode.get(r.stockCode);if(!ts?.length)continue;const k=key(d,r.stockCode),old=stockThemes.get(k);stockThemes.set(k,old?[...new Set([...old,...ts])]:ts);}}
- const coverage:CoverageDay[]=cal.map(d=>{const rs=barsAll.get(d)||[],cap=rs.filter(x=>x.floatMarketCap!==null&&Number.isFinite(x.floatMarketCap)&&x.floatMarketCap>0).length,theme=rs.filter(x=>(stockThemes.get(key(d,x.stockCode))||[]).length>0).length,act=activeOn(d),barCoverage=act?rs.length/act:0,capCoverage=act?cap/act:0;
-  return{tradeDate:d,activeStocks:act,barStocks:rs.length,capStocks:cap,themeStocks:theme,stageAvailable:!!sent.get(d)?.sentimentStage,barCoverage,capCoverage,dataGap:barCoverage<.9||capCoverage<.9};});
+  for(const r of barsAll.get(d)||[]){const ts=byCode.get(r.stockCode);if(!ts?.length)continue;const k=key(d,r.stockCode),old=stockThemes.get(k);stockThemes.set(k,old?[...new Set([...old,...ts])]:ts);}
+  if(coop&&Date.now()-coopYieldAt>=FEATURE_YIELD_MS){await coop.yield();coopYieldAt=Date.now();}}
+ coop?.progress?.("统计覆盖度",0.78);
+ const coverage:CoverageDay[]=[];
+ for(const d of cal){const rs=barsAll.get(d)||[],cap=rs.filter(x=>x.floatMarketCap!==null&&Number.isFinite(x.floatMarketCap)&&x.floatMarketCap>0).length,theme=rs.filter(x=>(stockThemes.get(key(d,x.stockCode))||[]).length>0).length,act=activeOn(d),barCoverage=act?rs.length/act:0,capCoverage=act?cap/act:0;
+  coverage.push({tradeDate:d,activeStocks:act,barStocks:rs.length,capStocks:cap,themeStocks:theme,stageAvailable:!!sent.get(d)?.sentimentStage,barCoverage,capCoverage,dataGap:barCoverage<.9||capCoverage<.9});
+  if(coop&&Date.now()-coopYieldAt>=FEATURE_YIELD_MS){await coop.yield();coopYieldAt=Date.now();}}
  const warmupDates=cal.slice(-300,-220),dates=cal.slice(-220),dateSet=new Set(dates);
  return{barsByDate:barsAll,dates,warmupDates,marketByDate:market,themeByDate:themes,stockThemes,coverage:coverage.filter(x=>dateSet.has(x.tradeDate)),asOf:dates[dates.length-1]||"",fieldVersions:[...new Set(dailyStocks.map(x=>(x as any).fieldVersion).filter(Boolean))],
   themeUniverse:{days:universeDays,approxDays,firstSnapshot:snapshots[0]?.date??null,lastSnapshot:snapshots[snapshots.length-1]?.date??null}};
