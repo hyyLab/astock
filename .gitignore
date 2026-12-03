@@ -24,3 +24,7 @@ data/tomorrow-picks/
 data/perf/
 
 tsconfig.tsbuildinfo
+
+# auto-push runtime artifacts (real holdings + push logs; example file is tracked)
+data/holdings.json
+logs/

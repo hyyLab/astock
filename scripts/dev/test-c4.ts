@@ -1,4 +1,4 @@
-// ============================================================
+﻿// ============================================================
 // C4 故障演练总验收（离线，不连 PG、不改数据库、不跑真机）。
 //
 //   bun scripts/dev/test-c4.ts
@@ -182,8 +182,8 @@ headline(6, "红线：无 migration/reset/drop、不连真实 PG、无 lock/tsco
   // V2.1 第 1 步在 feat/open-verdict-ui 上做前端整合，同样只跑离线演练、不连 PG。
   // 沿用 6bd1dde「post-merge main 放宽」的先例，把合法分支追加进白名单。
   // fix/review-findings：2026-12-03 评审修复分支，同样只跑离线演练、不连 PG。
-  // feat/sentiment-v2：情绪温度 v2 改造，同样只跑离线演练、不连 PG。
-  check(["feat/strategies-precompute", "main", "feat/open-verdict-ui", "fix/review-findings", "feat/sentiment-v2"].includes((branch.stdout ?? "").trim()),
+  // feat/sentiment-v2 and feat/auto-push: offline-only branches, same whitelist precedent.
+  check(["feat/strategies-precompute", "main", "feat/open-verdict-ui", "fix/review-findings", "feat/sentiment-v2", "feat/auto-push"].includes((branch.stdout ?? "").trim()),
     `当前分支在允许清单内（实际 ${(branch.stdout ?? "").trim() || "?"}）`);
   // 远端 main 的哈希由交付复核单独用 git ls-remote 确认（脚本不依赖网络）。
   console.log(`     evidence: changedFiles=${changed.length}: ${changed.join(", ")}`);
