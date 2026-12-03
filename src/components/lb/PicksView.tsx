@@ -9,6 +9,7 @@
 import { useEffect, useState } from "react";
 import { RefreshCw, Crosshair, AlertTriangle, ChevronDown, ChevronUp } from "lucide-react";
 import type { TomorrowPicksResult, TomorrowPick, BuyPlan } from "@/backtest/tomorrowPicks";
+import OpenVerdictSection from "@/components/lb/OpenVerdictSection";
 
 const f2 = (x: number | null | undefined) => (x == null ? "—" : x.toFixed(2));
 const pct0 = (x: number | null | undefined) => (x == null ? "N/A" : (x * 100).toFixed(0) + "%");
@@ -89,7 +90,13 @@ function PickCard({ p }: { p: TomorrowPick }) {
 }
 
 
-function EventCandidateCard({ c }: { c: TomorrowPicksResult["eventCandidates"][number] }) {
+function EventCandidateCard({ c, defaultOpen, buyPlan }: {
+  c: TomorrowPicksResult["eventCandidates"][number];
+  /** 后续自动拉取 T+1 开盘价预留接口；本期只做手动输入，PicksView 不传。 */
+  defaultOpen?: number;
+  /** 同股票趋势候选的「突破追涨」BuyPlan，用于追涨标记（纯前端关联）。 */
+  buyPlan?: BuyPlan | null;
+}) {
   const gradeClass = c.c1Grade === "A" ? "text-up" : c.c1Grade === "UNKNOWN" ? "text-warn" : "text-fg2";
   return (
     <div className="rounded border border-border bg-card px-3 py-2 text-[12px]">
@@ -126,6 +133,16 @@ function EventCandidateCard({ c }: { c: TomorrowPicksResult["eventCandidates"][n
           <div className="mt-0.5 text-dim">previewTarget 仅展示；T+1 实际开盘价须落入区间并通过第二次止损距离检查。</div>
           {c.c2Plan.skipReasons.map((reason,i)=><div key={i} className="text-warn">· {reason}</div>)}
         </div>
+      )}
+      {/* c2Plan 为 null 或 status !== READY 的卡不显示开盘价输入区（V2.1 第 1 步） */}
+      {c.c2Plan && c.c2Plan.status === "READY" && (
+        <OpenVerdictSection
+          c2Plan={c.c2Plan}
+          sigma={c.sigma}
+          atr14={c.atr14}
+          buyPlan={buyPlan ?? null}
+          defaultOpen={defaultOpen}
+        />
       )}
       <div className="mt-1 space-y-0.5 text-[11px] leading-relaxed text-fg2">{c.reasons.map((r,i)=><div key={i}>· {r}</div>)}</div>
     </div>
@@ -168,6 +185,14 @@ export default function PicksView() {
   if (error || !data) return <div className="space-y-3">{header}<div className="py-20 text-center text-dim">加载失败：{error}<button onClick={load} className="ml-2 rounded border border-border px-2 py-0.5 hover:bg-subtle">重试</button></div></div>;
 
   const groups = data.summary.map((s) => ({ s, picks: data.picks.filter((p) => p.strategy === s.strategy) }));
+  // 追涨判定复用「卡上已有」的 BuyPlan（PlanBox 的 trigger / maxChase）：
+  // 事件候选类型本身不含 BuyPlan，这里按 stockCode 纯前端关联趋势候选的
+  // 「突破追涨」计划，不新增 API、不改后端类型、不动数据库。
+  const chaseByCode = new Map<string, BuyPlan>();
+  for (const p of data.picks) {
+    const plan = p.plans.find((x) => x.mode === "突破追涨" && x.trigger !== null && x.maxChase !== null);
+    if (plan && !chaseByCode.has(p.stockCode)) chaseByCode.set(p.stockCode, plan);
+  }
   return (
     <div className="space-y-3">
       {header}
@@ -200,7 +225,7 @@ export default function PicksView() {
           · 代理启用 {data.eventCoverage.proxyActivated ? "是" : "否"} · 代理可用 {data.eventCoverage.proxyEligible} · 代理使用 {data.eventCoverage.proxyUsed} · 未解决 {data.eventCoverage.unresolved}
           <br />ATR14 可用 {data.eventCoverage.atrAvailable}/{data.eventCoverage.candidateCount} · σ 可用 {data.eventCoverage.sigmaAvailable}/{data.eventCoverage.candidateCount}
         </div>
-        {(data.eventCandidates ?? []).length ? data.eventCandidates.map(c => <EventCandidateCard key={c.eventDate+c.stockCode} c={c} />)
+        {(data.eventCandidates ?? []).length ? data.eventCandidates.map(c => <EventCandidateCard key={c.eventDate+c.stockCode} c={c} buyPlan={chaseByCode.get(c.stockCode) ?? null} />)
           : <div className="rounded border border-dashed border-border px-3 py-2 text-[12px] text-dim">当前窗口无事件候选</div>}
       </section>
 
