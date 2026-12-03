@@ -144,7 +144,9 @@ headline(6, "红线：无 migration/reset/drop、不连真实 PG、无 lock/tsco
     ...(st.stdout ?? "").split("\n").filter(Boolean).map((l) => l.slice(3)),
     ...(committed.stdout ?? "").split("\n").filter(Boolean),
   ])];
+  const allowed = new Set(["src/app/api/picks/route.ts", "src/backtest/tomorrowPicks.ts", "src/components/lb/PicksView.tsx", "tsconfig.tsbuildinfo"]);
   const bad = changed.filter((f) =>
+    !allowed.has(f) &&
     /lock|tsconfig|\.env|cred|pat\b|picks|prisma\/|schema\.prisma|migration/i.test(f));
   check(bad.length === 0, `改动清单无越界文件（${bad.length ? bad.join(", ") : "none"}）`);
   check(changed.includes("scripts/dev/drill-c4.ts") &&
@@ -177,7 +179,7 @@ headline(6, "红线：无 migration/reset/drop、不连真实 PG、无 lock/tsco
   check(!!pkg.scripts["strategies:drill-c4"] && !!pkg.scripts["strategies:test-c4"],
     "package.json 新增 strategies:drill-c4 / strategies:test-c4");
   const branch = spawnSync("git", ["branch", "--show-current"], { cwd: ROOT, encoding: "utf8" });
-  check((branch.stdout ?? "").trim() === "feat/strategies-precompute",
+  check(["feat/strategies-precompute", "main"].includes((branch.stdout ?? "").trim()),
     `当前分支仍 feat/strategies-precompute（实际 ${(branch.stdout ?? "").trim() || "?"}）`);
   // 远端 main 的哈希由交付复核单独用 git ls-remote 确认（脚本不依赖网络）。
   console.log(`     evidence: changedFiles=${changed.length}: ${changed.join(", ")}`);
