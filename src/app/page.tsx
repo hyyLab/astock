@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 // 连板复盘 · 主页
 // 仅 / 一个页面路由，视图通过 hash 路由切换：
@@ -34,6 +34,7 @@ import UsMarketView from "@/components/lb/UsMarketView";
 import StrategyView from "@/components/lb/StrategyView";
 import BriefingView from "@/components/lb/BriefingView";
 import PicksView from "@/components/lb/PicksView";
+import ZoneWatchView from "@/components/lb/ZoneWatchView";
 import ViewErrorBoundary from "@/components/lb/ViewErrorBoundary";
 
 export default function Home() {
@@ -66,6 +67,7 @@ export default function Home() {
         {route.view === "strategy" && <StrategyView />}
         {route.view === "briefing" && <BriefingView />}
         {route.view === "picks" && <PicksView />}
+        {route.view === "zonewatch" && <ZoneWatchView />}
         {route.view === "dragon" && <DragonView />}
         {route.view === "stocks" && <StocksView />}
         </ViewErrorBoundary>

@@ -26,7 +26,7 @@
 //   - 单飞：同 key 已有 queued / running / done 记录时不重复入队。
 // ============================================================
 
-import { cacheSet } from "@/lib/cache";
+import { cacheSet, cacheGetAny } from "@/lib/cache";
 import { getTomorrowPicks } from "@/backtest/tomorrowPicks";
 import type { TrendCoop, TrendPresetId } from "@/backtest/trendBacktest";
 
@@ -81,7 +81,12 @@ export function getPicksJob(key: string): PicksJobView | null {
 export function ensurePicksJob(params: { key: string; preset: TrendPresetId; next?: string; staleKey: string }): PicksJobView {
   const s = jobStore();
   const existing = s.get(params.key);
-  if (existing && (existing.status === "queued" || existing.status === "running" || existing.status === "done")) {
+  if (existing && (existing.status === "queued" || existing.status === "running")) {
+    return { ...existing };
+  }
+  // done 但缓存里已经没有结果（dev HMR 重建过 cache 模块、或 TTL 过期被清）：
+  // 作业记录还在 globalThis 上，结果却丢了——这种「空 done」必须替换重算，否则永远 202。
+  if (existing && existing.status === "done" && cacheGetAny(params.key)) {
     return { ...existing };
   }
   const rec: PicksJobRecord = {

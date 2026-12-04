@@ -10,7 +10,9 @@ interface CacheEntry {
   data: unknown;
 }
 
-const store = new Map<string, CacheEntry>();
+// HMR 防丢：dev 下路由模块重建会换模块实例，store 挂 globalThis 才不会把已算好的结果弄丢（与 picksJobRunner 的 jobStore 同一先例）。
+const g = globalThis as typeof globalThis & { __lbCache?: Map<string, CacheEntry> };
+const store = g.__lbCache ?? (g.__lbCache = new Map<string, CacheEntry>());
 const DEFAULT_TTL_MS = 60_000;
 
 export function cacheGet<T>(key: string): T | null {
