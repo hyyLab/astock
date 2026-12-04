@@ -55,11 +55,18 @@ function ma(rows: DailyRow[], n: number, endIdx: number): number | null {
 }
 
 export async function getTomorrowCandidates(date?: string): Promise<TomorrowCandidate[]> {
-  // perf: read only the columns DailyRow needs (was SELECT * on ~1.1M DailyStock rows); history stats still
-  // need every date, so the row set is unchanged. LimitUp history only feeds the name table, so it reads two
-  // columns; full LimitUp/DailyConcept rows are needed only for the target date.
+  // perf: read only the columns DailyRow needs (was SELECT * on ~1.1M DailyStock rows).
+  // perf 2026-12-04: DailyStock 全表已 600 万行，全量读 46~52s（/api/briefing 冷启动 150s 的元凶）。
+  // 改为只读最近 CANDIDATE_WINDOW=22 个交易日（MA20 需 20 根 + 2 天余量）；首阴/炸板历史统计
+  // 也只看这个窗口（老大拍板：历史比对不必全量）。limitUp/boardHistory 全量读都在 0.3s 内，保持不变。
+  const CANDIDATE_WINDOW = 22;
+  const windowRows = date
+    ? await prisma.$queryRaw<{ tradeDate: string }[]>`SELECT DISTINCT "tradeDate" FROM "DailyStock" WHERE "tradeDate" <= ${date} ORDER BY "tradeDate" DESC LIMIT ${CANDIDATE_WINDOW}`
+    : await prisma.$queryRaw<{ tradeDate: string }[]>`SELECT DISTINCT "tradeDate" FROM "DailyStock" ORDER BY "tradeDate" DESC LIMIT ${CANDIDATE_WINDOW}`;
+  const windowDates = windowRows.map((d) => d.tradeDate).sort();
   const [dsAll, luNames, bhAll] = await Promise.all([
     prisma.dailyStock.findMany({
+      where: { tradeDate: { in: windowDates } },
       orderBy: [{ stockCode: "asc" }, { tradeDate: "asc" }],
       select: { tradeDate: true, stockCode: true, open: true, high: true, low: true, close: true, prevClose: true, changePct: true, volumeRatio: true, turnoverRate: true, isLimitUp: true, isBroken: true },
     }),
