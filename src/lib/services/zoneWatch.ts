@@ -161,8 +161,10 @@ function eventZone(c: TomorrowPicksResult["eventCandidates"][number]): ZoneDef |
     stockName: c.stockName,
     strategyLabel: `C1 ${c.c1Grade} · C2低吸${c.eventKind === "炸板" ? " · 炸板" : ""}`,
     strategyKind: "event",
-    zoneLow: plan.BL,
-    zoneHigh: plan.BU,
+    // 一字板时 C2 区间倒挂（BU < BL），buildZones 会把 zoneHigh < zoneLow 的丢掉——
+    // 观察标的也要可见，这里取 min/max 保住展示（note 已注明仅供观察）。
+    zoneLow: Math.min(plan.BL, plan.BU),
+    zoneHigh: Math.max(plan.BL, plan.BU),
     stop: plan.previewStop,
     positionPct: null,
     preferred: false,

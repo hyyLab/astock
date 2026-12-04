@@ -75,12 +75,11 @@ function ZoneTable({ rows, watch, emptyText }: {
                 {signed(r.changePct, 2, "%")}
               </td>
               <td className="py-1.5 pr-2 text-[11px]">
-                {r.watchMode
-                  ? <span className="rounded bg-warn/10 px-1.5 py-0.5 text-warn">观察模式</span>
-                  : r.inZone
-                    ? <span className="font-medium text-gold">区间内</span>
-                    : <span className="text-dim">区间外</span>}
-                <span className="ml-1.5 text-[10px] tabular-nums text-dim">{r.pollTs}</span>
+                {r.watchMode ? <span className="rounded bg-warn/10 px-1.5 py-0.5 text-warn">观察模式</span>
+                  : r.inZone ? <span className="font-medium text-gold">区间内</span>
+                  : r.distLow >= 0
+                    ? <span className="font-medium text-up">区间外 ↑ 现价高于上沿</span>
+                    : <span className="font-medium text-down">区间外 ↓ 跌破下沿</span>}
                 {r.isSealed && <span className="ml-1 text-up">封板</span>}
                 {r.snapAgeMin !== null && r.snapAgeMin > 5 && (
                   <span className="ml-1 text-warn">滞后 {r.snapAgeMin}′</span>
