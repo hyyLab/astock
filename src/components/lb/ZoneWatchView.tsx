@@ -52,7 +52,7 @@ function ZoneTable({ rows, watch, emptyText }: {
               </td>
               <td className="py-1.5 pr-2">
                 <span className={`rounded px-1.5 py-0.5 ${
-                  watch ? "bg-warn/10 text-warn"
+                  r.watchMode ? "bg-warn/10 text-warn"
                     : r.strategyKind === "event" ? "bg-gold/15 text-gold"
                       : "bg-subtle text-fg2"
                 }`}>{r.strategyLabel}</span>
@@ -75,7 +75,7 @@ function ZoneTable({ rows, watch, emptyText }: {
                 {signed(r.changePct, 2, "%")}
               </td>
               <td className="py-1.5 pr-2 text-[11px]">
-                {watch
+                {r.watchMode
                   ? <span className="rounded bg-warn/10 px-1.5 py-0.5 text-warn">观察模式</span>
                   : r.inZone
                     ? <span className="font-medium text-gold">区间内</span>
@@ -101,6 +101,7 @@ export default function ZoneWatchView() {
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [reloadTick, setReloadTick] = useState(0);
+  const [filter, setFilter] = useState<"all" | "in" | "out" | "watch">("all");
 
   // 60 秒轮询；卸载 / 手动刷新时 AbortController 取消在途请求，避免竞态覆盖。
   // setState 只放在异步回调里（与 PicksView 的 react-hooks/set-state-in-effect 口径一致）。
@@ -203,31 +204,41 @@ export default function ZoneWatchView() {
         </section>
       )}
 
-      <section className="space-y-1.5">
-        <header className="flex flex-wrap items-baseline gap-2 text-[13px] font-medium">
-          落在低吸区间内<span className="text-[11px] font-normal text-dim">
-            按距区间下沿由近到远排序 · 距上下沿同时给「元 / 占现价%」· 每行快照时刻可核对
-          </span>
-        </header>
-        <ZoneTable
-          rows={d.rows}
-          emptyText={d.hasSnapshot
-            ? `当前没有候选落在自己的低吸区间内（区间外 ${d.outOfZoneCount} 条，无报价 ${d.noQuoteRows.length} 条）`
-            : "当日无盘中采样数据，无法判定区间"}
-        />
-      </section>
-
-      {d.watchRows.length > 0 && (
-        <section className="space-y-1.5">
-          <header className="flex flex-wrap items-baseline gap-2 text-[13px] font-medium">
-            <Eye className="h-3.5 w-3.5 text-warn" /> 观察模式
-            <span className="text-[11px] font-normal text-dim">
-              一字板候选 low 为涨停价、区间逻辑正在重做；C2 非 READY 同样归入此处，不参与普通低吸排序
-            </span>
-          </header>
-          <ZoneTable rows={d.watchRows} watch emptyText="无观察模式候选" />
-        </section>
-      )}
+      {(() => {
+        const all = [...d.rows, ...d.outOfZoneRows, ...d.watchRows]
+          .sort((a, b) => a.distLowPct - b.distLowPct || a.stockCode.localeCompare(b.stockCode));
+        const tabs: { id: typeof filter; label: string; count: number }[] = [
+          { id: "all", label: "全部", count: all.length },
+          { id: "in", label: "区间内", count: d.rows.length },
+          { id: "out", label: "区间外", count: d.outOfZoneRows.length },
+          { id: "watch", label: "观察模式", count: d.watchRows.length },
+        ];
+        const shown = filter === "all" ? all
+          : filter === "in" ? d.rows
+          : filter === "out" ? d.outOfZoneRows
+          : d.watchRows;
+        return (
+          <section className="space-y-1.5">
+            <div className="flex flex-wrap items-center gap-1.5">
+              {tabs.map((t) => (
+                <button
+                  key={t.id}
+                  onClick={() => setFilter(t.id)}
+                  className={`rounded-full px-3 py-1 text-[11px] transition-colors ${
+                    filter === t.id ? "bg-gold font-medium text-white" : "border border-border bg-card text-dim hover:bg-subtle"
+                  }`}
+                >
+                  {t.label} <span className="tabular-nums">{t.count}</span>
+                </button>
+              ))}
+              <span className="ml-2 text-[11px] text-dim">
+                按距区间下沿由近到远排序 · 距上下沿同时给「元 / 占现价%」· 每行快照时刻可核对
+              </span>
+            </div>
+            <ZoneTable rows={shown} watch={filter === "watch"} emptyText={d.hasSnapshot ? "该分类下暂无候选" : "当日无盘中采样数据，无法判定区间"} />
+          </section>
+        );
+      })()}
 
       {d.noQuoteRows.length > 0 && (
         <section className="space-y-1">

@@ -90,6 +90,7 @@ export interface ZoneWatchData {
   candidateCount: number;         // 展开后的区间条数
   rows: ZoneWatchRow[];           // 主表：非观察模式 + 现价落在区间内
   watchRows: ZoneWatchRow[];      // 观察模式（一字板 / C2 SKIP）
+  outOfZoneRows: ZoneWatchRow[];  // 有报价但不在区间内（前端可筛选查看）
   outOfZoneCount: number;         // 有报价但不在区间内（不展示，仅计数）
   noQuoteRows: ZoneNoQuoteRow[];  // 当日无采样，未参与判定
   warnings: string[];
@@ -251,6 +252,7 @@ async function computeZoneWatch(
 
   const rows: ZoneWatchRow[] = [];
   const watchRows: ZoneWatchRow[] = [];
+  const outOfZoneRows: ZoneWatchRow[] = [];
   const noQuoteRows: ZoneNoQuoteRow[] = [];
   let outOfZoneCount = 0;
 
@@ -282,7 +284,7 @@ async function computeZoneWatch(
     };
     if (z.watchMode) watchRows.push(row);
     else if (inZone) rows.push(row);
-    else outOfZoneCount++;
+    else { outOfZoneCount++; outOfZoneRows.push(row); }
   }
 
   // 普通低吸排序：越贴近区间下沿越靠前，并列时跌幅大者优先；观察模式独立分区不混排。
@@ -309,6 +311,7 @@ async function computeZoneWatch(
     candidateCount: zones.length,
     rows,
     watchRows,
+    outOfZoneRows,
     outOfZoneCount,
     noQuoteRows,
     warnings,
